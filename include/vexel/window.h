@@ -75,6 +75,14 @@ typedef struct vx_window_desc {
     int32_t height;       /* logical pixels, > 0 */
     uint32_t flags;       /* enum vx_window_flags */
     uint32_t chrome;      /* enum vx_chrome_preset */
+    /* Phase 5. Optional owner (NULL = an ordinary top-level window). An
+     * owned window (tool window, dialog, pop-out) stays above its owner,
+     * has no taskbar entry of its own and is minimized and restored with it:
+     * Win32 owner window (GWLP_HWNDPARENT), X11 WM_TRANSIENT_FOR, Wayland
+     * xdg_toplevel.set_parent. Destroying the owner does not destroy owned
+     * windows: they become top-level. Callers built against the Phase 4
+     * header pass the smaller struct_size and get no owner. */
+    vx_window *owner;
 } vx_window_desc;
 
 /* Results of hit testing used to implement custom chrome (WM_NCHITTEST on
@@ -129,7 +137,39 @@ enum vx_event_type {
      * sent on X11 only: on Windows, call vx_window_get_screen_bounds()
      * when you need the position (UI Automation does not need it), and
      * Wayland does not tell clients where they are. */
-    VX_EVENT_MOVE = 14
+    VX_EVENT_MOVE = 14,
+    /* Drag and drop (Phase 5), only for windows that are drop targets
+     * (vx_window_set_drop_target). data.drag holds the pointer position,
+     * the formats the dragged data offers and the actions its source
+     * allows. Answer each ENTER / OVER with vx_window_set_drop_action():
+     * the OS shows that answer to the user (cursor, source feedback). The
+     * dragged data itself can be read (vx_drag_get_text,
+     * vx_drag_get_file) once VX_EVENT_DROP arrives. */
+    VX_EVENT_DRAG_ENTER = 15,
+    VX_EVENT_DRAG_OVER = 16,  /* the pointer moved or the modifiers changed */
+    VX_EVENT_DRAG_LEAVE = 17, /* left the window or was cancelled; no data */
+    VX_EVENT_DROP = 18,       /* dropped: data.drag.action is the action */
+    /* A drag this window started (vx_window_start_drag) ended.
+     * data.drag.action is what the target did (VX_DRAG_ACTION_MOVE: delete
+     * the source data), or VX_DRAG_ACTION_NONE when it was cancelled or
+     * refused. */
+    VX_EVENT_DRAG_FINISHED = 19
+};
+
+/* What dragged data contains (bit flags). */
+enum vx_drag_format {
+    VX_DRAG_FORMAT_TEXT = 1U << 0,  /* UTF-8 text (text/plain;charset=utf-8,
+                                       UTF8_STRING, CF_UNICODETEXT) */
+    VX_DRAG_FORMAT_FILES = 1U << 1  /* local file paths (text/uri-list,
+                                       CF_HDROP) */
+};
+
+/* Drag-and-drop actions (bit flags where a set is meant). */
+enum vx_drag_action {
+    VX_DRAG_ACTION_NONE = 0,
+    VX_DRAG_ACTION_COPY = 1U << 0,
+    VX_DRAG_ACTION_MOVE = 1U << 1,
+    VX_DRAG_ACTION_LINK = 1U << 2
 };
 
 enum vx_modifier_flags {
@@ -274,6 +314,15 @@ typedef struct vx_event_move {
     int32_t y;
 } vx_event_move;
 
+typedef struct vx_event_drag {
+    vx_point position;  /* logical, client-relative (not for LEAVE/FINISHED) */
+    uint32_t formats;   /* enum vx_drag_format the data offers */
+    uint32_t actions;   /* enum vx_drag_action set the source allows */
+    uint32_t action;    /* DROP / FINISHED: the action performed */
+    uint32_t modifiers; /* enum vx_modifier_flags, where the OS reports them */
+    bool from_self;     /* the drag was started by this process */
+} vx_event_drag;
+
 typedef struct vx_event {
     uint32_t struct_size; /* sizeof(vx_event) */
     uint32_t type;        /* enum vx_event_type */
@@ -290,6 +339,7 @@ typedef struct vx_event {
         vx_event_window_state state;
         vx_event_ime ime;
         vx_event_move move;
+        vx_event_drag drag;
     } data;
 } vx_event;
 
@@ -537,6 +587,115 @@ VX_WINDOW_API vx_result vx_clipboard_set_text(vx_window *window,
  * Returns 0 when the clipboard holds no text. */
 VX_WINDOW_API size_t vx_clipboard_get_text(vx_window *window, char *buffer,
                                            size_t buffer_size);
+
+/* Owned windows (Phase 5) -------------------------------------------------- */
+
+/* Make `window` owned by `owner` (see vx_window_desc.owner), or a
+ * top-level window again with NULL. A window cannot own itself or one of
+ * its owners (VX_ERROR_INVALID_ARGUMENT). UI thread. */
+VX_WINDOW_API vx_result vx_window_set_owner(vx_window *window, vx_window *owner);
+VX_WINDOW_API vx_window *vx_window_get_owner(const vx_window *window);
+
+/* Run on the UI thread (Phase 5) ----------------------------------------- */
+
+typedef void (*vx_loop_task_fn)(void *userdata);
+
+/*
+ * Run `task(userdata)` once on the thread that runs the event loop, during
+ * the next vx_poll_events() / vx_wait_events(), and wake that thread.
+ * Thread-safe: the way for worker threads to hand results to the UI.
+ * Tasks run in the order they were posted. Tasks still queued when the
+ * process exits are dropped without being run.
+ */
+VX_WINDOW_API vx_result vx_loop_post(vx_loop_task_fn task, void *userdata);
+
+/*
+ * Keep vx_wait_events() blocking and returning true while no window is
+ * open (an app that lives in the tray, or between two windows). Counted:
+ * each retain needs one release. Tray icons and pending dialogs retain the
+ * loop on their own. Thread-safe.
+ */
+VX_WINDOW_API void vx_loop_retain(void);
+VX_WINDOW_API void vx_loop_release(void);
+
+/* Drag and drop (Phase 5) --------------------------------------------------
+ *
+ * Into the app: make a window a drop target for some formats; the OS then
+ * sends VX_EVENT_DRAG_ENTER / OVER / LEAVE / DROP events while something
+ * that offers one of them is dragged over it (files from a file manager,
+ * text from an editor, or data dragged out of one of this app's own
+ * windows). Win32: OLE IDropTarget (RegisterDragDrop); X11: XDND version 5;
+ * Wayland: wl_data_device. Out of the app: vx_window_start_drag().
+ * Everything here runs on the UI thread. */
+
+/* `formats` (enum vx_drag_format) this window accepts; 0 stops being a
+ * drop target. Win32 needs the UI thread in a single-threaded COM
+ * apartment: OleInitialize is called on it the first time (it fails with
+ * VX_ERROR_PLATFORM when the thread already joined the multithreaded
+ * apartment). */
+VX_WINDOW_API vx_result vx_window_set_drop_target(vx_window *window, uint32_t formats);
+
+/* Answer the current drag: the action (one enum vx_drag_action, NONE =
+ * refuse) a drop at the last reported position would perform. The OS
+ * shows it in the cursor and to the drag source. Reset to NONE by each
+ * VX_EVENT_DRAG_ENTER. An action the source does not allow counts as
+ * NONE. */
+VX_WINDOW_API vx_result vx_window_set_drop_action(vx_window *window, uint32_t action);
+VX_WINDOW_API uint32_t vx_window_get_drop_action(const vx_window *window);
+
+/* The data of the latest drop on `window`: valid from VX_EVENT_DROP until
+ * the next drag enters the window. Text: copied into `buffer`
+ * (NUL-terminated, cut at a code point) with its full length returned,
+ * snprintf style; 0 when the drop had no text. Files: UTF-8 absolute
+ * paths. */
+VX_WINDOW_API size_t vx_drag_get_text(const vx_window *window, char *buffer, size_t buffer_size);
+VX_WINDOW_API uint32_t vx_drag_get_file_count(const vx_window *window);
+VX_WINDOW_API size_t vx_drag_get_file(const vx_window *window, uint32_t index, char *buffer,
+                                      size_t buffer_size);
+
+/* Data offered by a drag that starts in this process. Copied. */
+typedef struct vx_drag_data {
+    uint32_t struct_size;    /* sizeof(vx_drag_data) */
+    const char *text;        /* UTF-8, may be NULL */
+    size_t text_length;      /* bytes; SIZE_MAX = NUL-terminated */
+    const char *const *files; /* UTF-8 absolute paths, may be NULL */
+    uint32_t file_count;
+} vx_drag_data;
+
+/*
+ * Start dragging `data` out of `window` (to another app, the desktop or
+ * another window of this app), offering the `allowed_actions` set. Call it
+ * while a mouse button is held, normally from a VX_EVENT_MOUSE_MOVE after
+ * the pointer moved a few pixels from the press. The result arrives as
+ * VX_EVENT_DRAG_FINISHED on `window`.
+ *
+ * Win32: DoDragDrop runs the OS's modal drag loop, so this returns once
+ * the drag ended (VX_EVENT_DRAG_FINISHED is queued by then). Drag events
+ * for this process's own windows are delivered during that loop (the
+ * callbacks run nested inside this call). X11 and Wayland return at once
+ * and the drag runs in the event loop. Headless windows drag only to
+ * other windows of the process through vx_window_simulate_drop().
+ * VX_ERROR_INVALID_STATE when a drag is already running.
+ */
+VX_WINDOW_API vx_result vx_window_start_drag(vx_window *window, const vx_drag_data *data,
+                                             uint32_t allowed_actions);
+
+/*
+ * Tests and automation: deliver a drag event to `window` as if the OS had
+ * sent it, on any backend. `type` is VX_EVENT_DRAG_ENTER, DRAG_OVER,
+ * DRAG_LEAVE or DROP; `data` (ENTER and DROP) replaces the window's drag
+ * data; `allowed_actions` is the simulated source's set. A DROP carries
+ * the action last set with vx_window_set_drop_action(), or none (then
+ * the app sees DRAG_LEAVE, as for a refused OS drop). With `data` NULL the
+ * payload of this process's running drag (vx_window_start_drag) is used,
+ * and a DROP ends that drag (VX_EVENT_DRAG_FINISHED to its source); with no
+ * such drag, an OVER or LEAVE keeps the formats of the ENTER's data. The
+ * event is queued like an OS event. VX_ERROR_INVALID_STATE when the window
+ * is not a drop target for any format of the data, or for a DROP, OVER or
+ * LEAVE without an ENTER first.
+ */
+VX_WINDOW_API vx_result vx_window_simulate_drop(vx_window *window, uint32_t type, vx_point position,
+                                                const vx_drag_data *data, uint32_t allowed_actions);
 
 VX_EXTERN_C_END
 

@@ -351,7 +351,7 @@ jobs:
         run: >
           cmake --build build --parallel --target hello_window text_editor test_chrome_x11 test_chrome_wayland
           test_text_input_x11 test_text_input_wayland test_a11y_atspi widget_gallery hello_app test_ui_latency
-          widget_pack_gallery
+          widget_pack_gallery test_dnd_x11 test_dnd_wayland
       - name: Start Xvfb and weston (headless)
         run: |
           set -euo pipefail

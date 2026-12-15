@@ -33,6 +33,7 @@ vx_widget::~vx_widget() {
         children.pop_back();
     }
     if (window != nullptr) {
+        window->app.widget_gone(this);
         window->widget_destroyed(this);
         if (a11y != nullptr) {
             window->unregister_node(a11y);
@@ -729,7 +730,7 @@ vx_result vx_widget_set_context_menu(vx_widget *widget, vx_widget *menu) {
 
 vx_result vx_widget_connect(vx_widget *widget, uint32_t signal, vx_widget_fn callback, void *userdata,
                             uint32_t *out_connection_id) {
-    if (widget == nullptr || callback == nullptr || signal > VX_WIDGET_ON_FOCUS) {
+    if (widget == nullptr || callback == nullptr || signal > VX_WIDGET_ON_DOCK) {
         return VX_ERROR_INVALID_ARGUMENT;
     }
     static uint32_t next_id = 1;

@@ -23,6 +23,7 @@
 
 #include "vexel/base.h"
 #include "vexel/window.h"
+#include "vexel/desktop.h"
 #include "vexel/render.h"
 #include "vexel/text.h"
 #include "vexel/layout.h"

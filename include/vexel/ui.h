@@ -39,6 +39,7 @@
 
 #include "vexel/base.h"
 #include "vexel/window.h"
+#include "vexel/desktop.h"
 #include "vexel/render.h"
 #include "vexel/text.h"
 #include "vexel/layout.h"
@@ -316,7 +317,9 @@ enum vx_widget_signal {
     VX_WIDGET_ON_CHANGE = 1,   /* value or text changed by the user or code */
     VX_WIDGET_ON_SUBMIT = 2,   /* Enter in a text input */
     VX_WIDGET_ON_CLOSE = 3,    /* dialog or menu closed */
-    VX_WIDGET_ON_FOCUS = 4     /* gained or lost keyboard focus */
+    VX_WIDGET_ON_FOCUS = 4,    /* gained or lost keyboard focus */
+    VX_WIDGET_ON_DOCK = 5      /* popped out into its own window or docked
+                                  back (vx_widget_popout_window tells which) */
 };
 
 /* Properties that can be bound to signals (vx_widget_bind). */
@@ -549,6 +552,136 @@ VX_UI_API vx_result vx_date_picker_get_date(const vx_widget *picker, int32_t *ou
  * Its palette opens like a date picker's calendar; arrows move in it. */
 VX_UI_API vx_result vx_color_picker_set_color(vx_widget *picker, vx_color color);
 VX_UI_API vx_result vx_color_picker_get_color(const vx_widget *picker, vx_color *out_color);
+
+VX_EXTERN_C_END
+
+/* ========================================================================= */
+/* Desktop integration: windows, pop-outs, drag and drop, dialogs            */
+/* ========================================================================= */
+
+/* ---- Multiple windows -------------------------------------------------- */
+
+/* One payload of a widget drag (copied when the drag starts). */
+typedef struct vx_drag_source_desc {
+    uint32_t struct_size; /* sizeof(vx_drag_source_desc) */
+    /* A drag starts (the pointer moved 4 px with the button held, or
+     * Ctrl+Shift+D on the focused source): fill `data` (text and/or files,
+     * see vx_drag_data in window.h; the strings are copied right after the
+     * call) and `*actions` (enum vx_drag_action bits). Return false to not
+     * start a drag. */
+    bool (*provide)(vx_widget *source, vx_drag_data *data, uint32_t *actions, void *userdata);
+    /* The drag ended: `action` is what the target did, or
+     * VX_DRAG_ACTION_NONE when it was cancelled or refused. May be NULL. */
+    void (*finished)(vx_widget *source, uint32_t action, void *userdata);
+    void *userdata;
+} vx_drag_source_desc;
+
+/* What a drop target sees. */
+typedef struct vx_drop_event {
+    uint32_t struct_size;   /* sizeof(vx_drop_event) */
+    uint32_t type;          /* VX_EVENT_DRAG_ENTER, _DRAG_OVER, _DRAG_LEAVE, _DROP */
+    vx_point position;      /* window logical coordinates (keyboard drags:
+                               the target's center) */
+    uint32_t formats;       /* enum vx_drag_format bits offered */
+    uint32_t actions;       /* enum vx_drag_action bits the source allows */
+    uint32_t modifiers;
+    bool from_keyboard;     /* Ctrl+Shift+D, Tab, Enter */
+    bool from_self;         /* the drag started in this process */
+    vx_widget *source;      /* the source widget when it is in this app */
+    /* DROP only: the payload, valid during the call. */
+    const char *text;       /* NULL when the drag has no text */
+    const char *const *files;
+    uint32_t file_count;
+} vx_drop_event;
+
+/* Answer ENTER / OVER with the action the drop would do (one of `actions`),
+ * or VX_DRAG_ACTION_NONE to refuse; the target is highlighted while it
+ * accepts. The answer to DROP is the action done. */
+typedef uint32_t (*vx_drop_fn)(vx_widget *target, const vx_drop_event *event, void *userdata);
+
+VX_EXTERN_C_BEGIN
+
+/* The app's open windows (pop-outs and built-in dialogs included), in
+ * creation order. */
+VX_UI_API size_t vx_app_window_count(const vx_app *app);
+VX_UI_API vx_ui_window *vx_app_window_at(const vx_app *app, size_t index);
+/* By default vx_app_run returns when the last window closes (unless a tray
+ * icon exists). With false it keeps running until vx_app_quit. */
+VX_UI_API vx_result vx_app_set_quit_on_last_window_closed(vx_app *app, bool quit);
+
+/* An owned window stays above its owner, minimizes with it and has no
+ * taskbar button of its own. NULL makes it top-level again. */
+VX_UI_API vx_result vx_ui_window_set_owner(vx_ui_window *window, vx_ui_window *owner);
+VX_UI_API vx_ui_window *vx_ui_window_get_owner(const vx_ui_window *window);
+
+/* ---- Moving widgets between windows ------------------------------------ */
+
+/*
+ * Move `widget` and its subtree under `new_parent` at child position
+ * `index` (SIZE_MAX or the child count: last), in the same or another
+ * window of the app. Widgets, their state, signal bindings, connections and
+ * accessibility nodes move with it (screen readers see the subtree leave
+ * one window and appear in the other). Open menus and popups in the subtree
+ * close; keyboard focus inside it follows it to the new window.
+ * Overlays (MODAL, CONTEXT_MENU, MENU, TOOLTIP) and window roots cannot be
+ * moved; `new_parent` must not be inside the subtree.
+ */
+VX_UI_API vx_result vx_widget_reparent(vx_widget *widget, vx_widget *new_parent, size_t index);
+
+/*
+ * Pop-out windows: move `widget` into a new window owned by its window
+ * (desc NULL: a resizable window titled with the widget's accessible label,
+ * as large as the widget). The window closes and the widget goes back to
+ * its place on vx_widget_dock(), when the window's close button is used,
+ * or when its owner closes. ON_DOCK is emitted on the widget both ways.
+ */
+VX_UI_API vx_result vx_widget_pop_out(vx_widget *widget, const vx_ui_window_desc *desc,
+                                      vx_ui_window **out_window);
+VX_UI_API vx_result vx_widget_dock(vx_widget *widget);
+/* The pop-out window holding `widget`, or NULL when it is docked. */
+VX_UI_API vx_ui_window *vx_widget_popout_window(const vx_widget *widget);
+
+/* ---- Drag and drop ------------------------------------------------------ */
+
+/*
+ * Make `widget` a drag source (desc NULL: no longer one). Drags between
+ * widgets of the app's windows stay inside VexelUI; when the pointer leaves
+ * the window the drag becomes an OS drag (vx_window_start_drag), so it can
+ * be dropped in other apps, the file manager, or another VexelUI window.
+ * Keyboard alternative (WCAG 2.1.1): Ctrl+Shift+D on the focused source (or
+ * a focused descendant) picks it up, Tab / Shift+Tab move between the drop
+ * targets that accept it (in every window of the app), Enter drops and
+ * Escape cancels. Screen readers follow the highlighted target.
+ */
+VX_UI_API vx_result vx_widget_set_drag_source(vx_widget *widget, const vx_drag_source_desc *desc);
+/*
+ * Make `widget` a drop target for `formats` (enum vx_drag_format bits; 0
+ * removes it) from other widgets and from the OS (files from the file
+ * manager, text from other apps). The nearest target under the pointer that
+ * accepts gets the events and is outlined in the theme's accent color.
+ */
+VX_UI_API vx_result vx_widget_set_drop_target(vx_widget *widget, uint32_t formats, vx_drop_fn callback,
+                                              void *userdata);
+/* The drop target outlined right now in the widget's window, or NULL. */
+VX_UI_API vx_widget *vx_ui_window_drop_highlight(const vx_ui_window *window);
+/* Start a keyboard drag from `source` (what Ctrl+Shift+D does). */
+VX_UI_API vx_result vx_widget_start_keyboard_drag(vx_widget *source);
+/* True while a widget drag (pointer or keyboard) is in progress. */
+VX_UI_API bool vx_app_drag_active(const vx_app *app);
+
+/* ---- Dialogs ------------------------------------------------------------ */
+
+/*
+ * vx_file_dialog_show / vx_message_box_show (desktop.h) parented to a
+ * framework window, with built-in VexelUI dialogs where the desktop has no
+ * native service (Linux without a portal, kdialog or zenity): the callback
+ * then reports backend "builtin". VEXEL_DIALOG_BACKEND=builtin forces them.
+ * `parent` may be NULL. The callback runs on the UI thread.
+ */
+VX_UI_API vx_result vx_ui_file_dialog(vx_app *app, vx_ui_window *parent, const vx_file_dialog_desc *desc,
+                                      vx_dialog_fn callback, void *userdata);
+VX_UI_API vx_result vx_ui_message_box(vx_app *app, vx_ui_window *parent, const vx_message_box_desc *desc,
+                                      vx_dialog_fn callback, void *userdata);
 
 VX_EXTERN_C_END
 

@@ -183,6 +183,13 @@ class X11Window final : public NativeWindow {
     void set_text_input(bool enabled, const vx_rect &caret) override;
 
     Window xid() const { return xid_; }
+    void apply_owner() override;
+    vx_result set_drop_target(uint32_t formats) override;
+    vx_result start_drag(const DragPayload &payload, uint32_t actions) override;
+    void cancel_drag() override;
+    void drop_action_changed() override;
+    // XDND (drag and drop, version 5): true when the event was a drag event.
+    bool handle_xdnd(XEvent &ev);
     // Input method (re)connected or gone (XIM server started or died).
     void create_ic(XIM im);
     void drop_ic() {
@@ -195,6 +202,59 @@ class X11Window final : public NativeWindow {
     void destroy_ic();
 
   private:
+    // ---- XDND target: a drag over this window -------------------------------
+    struct DropState {
+        Window source = 0;
+        int version = 0;
+        std::vector<Atom> types;
+        uint32_t formats = 0;
+        uint32_t allowed = 0;
+        bool entered = false; // VX_EVENT_DRAG_ENTER posted
+        vx_point position{0.0f, 0.0f};
+        uint32_t modifiers = 0;
+        bool dropping = false; // XdndDrop received, reading the data
+        Time drop_time = CurrentTime;
+        std::vector<Atom> to_read; // conversions still to request
+        Atom reading = 0;          // conversion in flight
+        DragPayload data;
+    };
+    DropState drop_;
+    void send_status();
+    void drop_read_next();
+    void drop_finish(bool success, uint32_t action);
+    void on_drop_selection(const XSelectionEvent &e);
+
+    // ---- XDND source: a drag this window started ------------------------------
+    struct DragSource {
+        bool active = false;
+        bool dropped = false; // XdndDrop sent, waiting for XdndFinished
+        DragPayload payload;
+        uint32_t allowed = 0;
+        std::vector<Atom> types;
+        std::string uri_list;
+        Window target = 0;  // window the XDND messages go to
+        Window target_window = 0; // the XdndAware window under the pointer
+        int target_version = 0;
+        bool waiting_status = false;
+        bool position_queued = false;
+        int queued_x = 0;
+        int queued_y = 0;
+        Time queued_time = CurrentTime;
+        uint32_t queued_modifiers = 0;
+        bool accepted = false;
+        uint32_t target_action = 0;
+        Time time = CurrentTime;
+    };
+    DragSource src_;
+    Time last_time_ = CurrentTime; // of the latest input event (selection ownership)
+    void source_motion(int root_x, int root_y, Time t, uint32_t modifiers);
+    void source_send_position();
+    void source_end(uint32_t action);
+    void source_leave_target();
+    void serve_xdnd_selection(const XSelectionRequestEvent &req);
+    Window find_xdnd_target(int root_x, int root_y, int &version, Window &proxy);
+    void send_xdnd(Window to, Atom type, long l1, long l2, long l3, long l4);
+
     void update_ic_focus();
     void lookup_text(XKeyEvent &key);
     // On-the-spot preedit callbacks (XIMPreeditCallbacks).
@@ -317,6 +377,14 @@ class X11Platform final : public Platform {
         xsettings_selection = atom(selection);
         xsettings_settings = atom("_XSETTINGS_SETTINGS");
         manager = atom("MANAGER");
+        {
+            const char *names[kXdndAtomCount] = {
+                "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished",
+                "XdndSelection", "XdndTypeList", "XdndActionCopy", "XdndActionMove", "XdndActionLink",
+                "XdndActionPrivate", "XdndActionAsk", "XdndActionList", "XdndProxy", "text/uri-list",
+                "text/plain;charset=utf-8", "text/plain", "TARGETS", "VEXEL_XDND_DATA"};
+            XInternAtoms(display_, const_cast<char **>(names), kXdndAtomCount, False, xdnd);
+        }
 
         Bool detectable = False;
         XkbSetDetectableAutoRepeat(display_, True, &detectable);
@@ -605,6 +673,50 @@ class X11Platform final : public Platform {
     Atom xsettings_selection = 0;
     Atom xsettings_settings = 0;
     Atom manager = 0;
+    // XDND and the data formats of drags.
+    enum XdndAtom {
+        kXdndAware = 0, kXdndEnter, kXdndPosition, kXdndStatus, kXdndLeave, kXdndDrop, kXdndFinished,
+        kXdndSelection, kXdndTypeList, kXdndActionCopy, kXdndActionMove, kXdndActionLink, kXdndActionPrivate,
+        kXdndActionAsk, kXdndActionList, kXdndProxy, kUriList, kTextPlainUtf8, kTextPlain, kTargetsAtom,
+        kXdndData, kXdndAtomCount
+    };
+    Atom xdnd[kXdndAtomCount] = {};
+    uint32_t action_from_atom(Atom a) const {
+        if (a == xdnd[kXdndActionCopy]) {
+            return VX_DRAG_ACTION_COPY;
+        }
+        if (a == xdnd[kXdndActionMove]) {
+            return VX_DRAG_ACTION_MOVE;
+        }
+        if (a == xdnd[kXdndActionLink]) {
+            return VX_DRAG_ACTION_LINK;
+        }
+        if (a == xdnd[kXdndActionPrivate] || a == xdnd[kXdndActionAsk]) {
+            return VX_DRAG_ACTION_COPY;
+        }
+        return VX_DRAG_ACTION_NONE;
+    }
+    Atom atom_from_action(uint32_t action) const {
+        switch (action) {
+        case VX_DRAG_ACTION_COPY: return xdnd[kXdndActionCopy];
+        case VX_DRAG_ACTION_MOVE: return xdnd[kXdndActionMove];
+        case VX_DRAG_ACTION_LINK: return xdnd[kXdndActionLink];
+        default: return None;
+        }
+    }
+    // The window under a drag that this process started, if it is one of
+    // ours (so its XDND messages can be matched).
+    X11Window *window_by_xid(Window xid) const {
+        for (X11Window *w : windows_) {
+            if (w->xid() == xid) {
+                return w;
+            }
+        }
+        return nullptr;
+    }
+    // A drag this process started and its source window, which receives
+    // the pointer while the drag runs.
+    X11Window *drag_source = nullptr;
 
   private:
     XIM im_ = nullptr;
@@ -938,6 +1050,12 @@ class X11Platform final : public Platform {
 };
 
 X11Window::~X11Window() {
+    if (src_.active) {
+        source_end(VX_DRAG_ACTION_NONE);
+    }
+    if (platform_.drag_source == this) {
+        platform_.drag_source = nullptr;
+    }
     platform_.forget(this);
     destroy_ic();
     Display *d = platform_.display();
@@ -1222,6 +1340,9 @@ vx_result X11Window::create(const vx_window_desc &desc) {
     set_title(window_->title);
     apply_size_hints();
     apply_chrome();
+    if (window_->owner != nullptr) {
+        apply_owner();
+    }
     create_ic(platform_.im());
     publish_screen_bounds(); // created at (0, 0) on the root window
     if ((window_->flags & VX_WINDOW_HIDDEN) == 0U) {
@@ -1473,6 +1594,9 @@ void X11Window::begin_wm_drag(uint32_t region, const XButtonEvent &e) {
 
 void X11Window::handle(XEvent &ev) {
     Display *d = platform_.display();
+    if (handle_xdnd(ev)) {
+        return;
+    }
     switch (ev.type) {
     case ConfigureNotify:
         post_resize(window_, ev.xconfigure.width, ev.xconfigure.height);
@@ -1701,6 +1825,618 @@ void X11Window::handle(XEvent &ev) {
     default:
         break;
     }
+}
+
+
+// ---- owned windows -----------------------------------------------------------
+
+void X11Window::apply_owner() {
+    Display *d = platform_.display();
+    if (window_->owner != nullptr && window_->owner->native) {
+        vx_surface_desc s{};
+        window_->owner->native->describe_surface(s);
+        XSetTransientForHint(d, xid_, static_cast<Window>(reinterpret_cast<uintptr_t>(s.native_window)));
+    } else {
+        XDeleteProperty(d, xid_, XA_WM_TRANSIENT_FOR);
+    }
+    XFlush(d);
+}
+
+// ---- XDND: helpers ---------------------------------------------------------------
+
+namespace {
+
+std::vector<Atom> read_atom_list(Display *d, Window w, Atom property) {
+    std::vector<Atom> out;
+    Atom type = 0;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long after = 0;
+    unsigned char *data = nullptr;
+    if (XGetWindowProperty(d, w, property, 0, 1024, False, XA_ATOM, &type, &format, &count, &after, &data) ==
+            Success &&
+        data != nullptr) {
+        if (format == 32) {
+            const auto *atoms = reinterpret_cast<const Atom *>(data);
+            out.assign(atoms, atoms + count);
+        }
+        XFree(data);
+    }
+    return out;
+}
+
+// XdndAware version of `w` (0 when not aware).
+int xdnd_version(Display *d, Window w, Atom aware) {
+    Atom type = 0;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long after = 0;
+    unsigned char *data = nullptr;
+    int version = 0;
+    if (XGetWindowProperty(d, w, aware, 0, 1, False, XA_ATOM, &type, &format, &count, &after, &data) ==
+            Success &&
+        data != nullptr) {
+        if (format == 32 && count == 1) {
+            version = static_cast<int>(reinterpret_cast<const Atom *>(data)[0]);
+        }
+        XFree(data);
+    }
+    return version;
+}
+
+} // namespace
+
+void X11Window::send_xdnd(Window to, Atom type, long l1, long l2, long l3, long l4) {
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.display = platform_.display();
+    ev.xclient.window = to;
+    ev.xclient.message_type = type;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = static_cast<long>(xid_);
+    ev.xclient.data.l[1] = l1;
+    ev.xclient.data.l[2] = l2;
+    ev.xclient.data.l[3] = l3;
+    ev.xclient.data.l[4] = l4;
+    XSendEvent(platform_.display(), to, False, NoEventMask, &ev);
+}
+
+vx_result X11Window::set_drop_target(uint32_t formats) {
+    Display *d = platform_.display();
+    if (formats != 0U) {
+        const Atom version = 5;
+        XChangeProperty(d, xid_, platform_.xdnd[X11Platform::kXdndAware], XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&version), 1);
+    } else {
+        XDeleteProperty(d, xid_, platform_.xdnd[X11Platform::kXdndAware]);
+    }
+    XFlush(d);
+    return VX_OK;
+}
+
+// ---- XDND target ---------------------------------------------------------------------
+
+void X11Window::send_status() {
+    if (drop_.source == 0) {
+        return;
+    }
+    const uint32_t action = effective_drop_action(*window_);
+    // l[1]: bit 0 accept, bit 1 keep sending positions (we want every move).
+    send_xdnd(drop_.source, platform_.xdnd[X11Platform::kXdndStatus], action != 0U ? 3L : 2L, 0, 0,
+              static_cast<long>(platform_.atom_from_action(action)));
+    XFlush(platform_.display());
+}
+
+void X11Window::drop_action_changed() {
+    if (drop_.source != 0 && drop_.entered && !drop_.dropping) {
+        send_status();
+    }
+}
+
+void X11Window::drop_read_next() {
+    Display *d = platform_.display();
+    if (drop_.to_read.empty()) {
+        drop_.reading = 0;
+        // Everything read: deliver the drop and tell the source.
+        DragPayload data = std::move(drop_.data);
+        drop_.data = DragPayload{};
+        const uint32_t action = post_drop(window_, drop_.position, std::move(data), drop_.allowed, drop_.modifiers);
+        drop_finish(action != 0U, action);
+        return;
+    }
+    drop_.reading = drop_.to_read.front();
+    drop_.to_read.erase(drop_.to_read.begin());
+    XDeleteProperty(d, xid_, platform_.xdnd[X11Platform::kXdndData]);
+    XConvertSelection(d, platform_.xdnd[X11Platform::kXdndSelection], drop_.reading,
+                      platform_.xdnd[X11Platform::kXdndData], xid_, drop_.drop_time);
+    XFlush(d);
+}
+
+void X11Window::drop_finish(bool success, uint32_t action) {
+    if (drop_.source != 0) {
+        send_xdnd(drop_.source, platform_.xdnd[X11Platform::kXdndFinished], success ? 1L : 0L,
+                  success ? static_cast<long>(platform_.atom_from_action(action)) : 0L, 0, 0);
+        XFlush(platform_.display());
+    }
+    drop_ = DropState{};
+}
+
+void X11Window::on_drop_selection(const XSelectionEvent &e) {
+    if (!drop_.dropping || e.target != drop_.reading) {
+        return;
+    }
+    std::string bytes;
+    if (e.property != None) {
+        Atom type = 0;
+        int format = 0;
+        unsigned long count = 0;
+        unsigned long after = 0;
+        unsigned char *data = nullptr;
+        if (XGetWindowProperty(platform_.display(), xid_, e.property, 0, 16L * 1024L * 1024L, True,
+                               AnyPropertyType, &type, &format, &count, &after, &data) == Success &&
+            data != nullptr) {
+            if (format == 8) {
+                bytes.assign(reinterpret_cast<const char *>(data), count);
+            }
+            XFree(data);
+        }
+    }
+    if (drop_.reading == platform_.xdnd[X11Platform::kUriList]) {
+        drop_.data.files = paths_from_uri_list(bytes);
+    } else if (!bytes.empty() || e.property != None) {
+        if (drop_.reading == XA_STRING) {
+            // Latin-1 to UTF-8.
+            std::string utf8;
+            for (const char ch : bytes) {
+                const auto c = static_cast<unsigned char>(ch);
+                if (c < 0x80U) {
+                    utf8.push_back(static_cast<char>(c));
+                } else {
+                    utf8.push_back(static_cast<char>(0xC0U | (c >> 6U)));
+                    utf8.push_back(static_cast<char>(0x80U | (c & 0x3FU)));
+                }
+            }
+            bytes.swap(utf8);
+        }
+        while (!bytes.empty() && bytes.back() == '\0') {
+            bytes.pop_back();
+        }
+        drop_.data.text = std::move(bytes);
+        drop_.data.has_text = true;
+    }
+    drop_read_next();
+}
+
+bool X11Window::handle_xdnd(XEvent &ev) {
+    Display *d = platform_.display();
+    X11Platform &p = platform_;
+    switch (ev.type) {
+    case KeyPress:
+    case KeyRelease:
+    case ButtonPress:
+    case ButtonRelease:
+        last_time_ = ev.type == KeyPress || ev.type == KeyRelease ? ev.xkey.time : ev.xbutton.time;
+        break;
+    case MotionNotify:
+        last_time_ = ev.xmotion.time;
+        break;
+    default:
+        break;
+    }
+
+    // ---- source side: this window started a drag -------------------------
+    if (src_.active) {
+        if (ev.type == MotionNotify) {
+            source_motion(ev.xmotion.x_root, ev.xmotion.y_root, ev.xmotion.time, x_modifiers(ev.xmotion.state));
+            return true;
+        }
+        if (ev.type == ButtonRelease && !src_.dropped) {
+            if (src_.target != 0 && src_.accepted && src_.target_action != 0U) {
+                send_xdnd(src_.target, p.xdnd[X11Platform::kXdndDrop], 0, static_cast<long>(ev.xbutton.time), 0, 0);
+                src_.dropped = true;
+                XUngrabPointer(d, ev.xbutton.time);
+                XUngrabKeyboard(d, ev.xbutton.time);
+                XFlush(d);
+            } else {
+                source_end(VX_DRAG_ACTION_NONE);
+            }
+            return true;
+        }
+        if (ev.type == ButtonPress) {
+            if (src_.dropped) {
+                // The target never answered: give up on it.
+                source_end(src_.target_action);
+                return false;
+            }
+            return true;
+        }
+        if (ev.type == KeyPress && !src_.dropped) {
+            if (XkbKeycodeToKeysym(d, static_cast<KeyCode>(ev.xkey.keycode), 0, 0) == XK_Escape) {
+                source_end(VX_DRAG_ACTION_NONE);
+            }
+            return true;
+        }
+        if (ev.type == KeyRelease && !src_.dropped) {
+            return true;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == p.xdnd[X11Platform::kXdndStatus]) {
+            if (static_cast<Window>(ev.xclient.data.l[0]) == src_.target_window || src_.target_window == 0) {
+                src_.waiting_status = false;
+                src_.accepted = (ev.xclient.data.l[1] & 1L) != 0;
+                src_.target_action = src_.accepted
+                                         ? p.action_from_atom(static_cast<Atom>(ev.xclient.data.l[4])) & src_.allowed
+                                         : 0U;
+                if (src_.accepted && src_.target_action == 0U) {
+                    // Old targets answer no action: copy.
+                    src_.target_action = (src_.allowed & VX_DRAG_ACTION_COPY) != 0U ? VX_DRAG_ACTION_COPY
+                                                                                     : VX_DRAG_ACTION_MOVE;
+                }
+                if (src_.position_queued) {
+                    source_send_position();
+                }
+            }
+            return true;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == p.xdnd[X11Platform::kXdndFinished]) {
+            if (src_.dropped) {
+                uint32_t action = src_.target_action;
+                if (src_.target_version >= 5) {
+                    action = (ev.xclient.data.l[1] & 1L) != 0
+                                 ? p.action_from_atom(static_cast<Atom>(ev.xclient.data.l[2]))
+                                 : static_cast<uint32_t>(VX_DRAG_ACTION_NONE);
+                }
+                source_end(action);
+            }
+            return true;
+        }
+    }
+    if (ev.type == SelectionRequest && ev.xselectionrequest.selection == p.xdnd[X11Platform::kXdndSelection]) {
+        serve_xdnd_selection(ev.xselectionrequest);
+        return true;
+    }
+    if (ev.type == SelectionClear && ev.xselectionclear.selection == p.xdnd[X11Platform::kXdndSelection]) {
+        return true;
+    }
+
+    // ---- target side ---------------------------------------------------------
+    if (ev.type == SelectionNotify && ev.xselection.selection == p.xdnd[X11Platform::kXdndSelection]) {
+        on_drop_selection(ev.xselection);
+        return true;
+    }
+    if (ev.type != ClientMessage) {
+        return false;
+    }
+    const XClientMessageEvent &cm = ev.xclient;
+    const auto source = static_cast<Window>(cm.data.l[0]);
+    if (cm.message_type == p.xdnd[X11Platform::kXdndEnter]) {
+        if (window_->drop_formats == 0U) {
+            return true;
+        }
+        if (drop_.dropping) {
+            drop_finish(false, 0); // a new drag while the last drop never got its data
+        }
+        drop_ = DropState{};
+        drop_.source = source;
+        drop_.version = static_cast<int>((static_cast<unsigned long>(cm.data.l[1]) >> 24U) & 0xFFU);
+        if ((cm.data.l[1] & 1L) != 0) {
+            drop_.types = read_atom_list(d, source, p.xdnd[X11Platform::kXdndTypeList]);
+        } else {
+            for (int i = 2; i <= 4; ++i) {
+                if (cm.data.l[i] != 0) {
+                    drop_.types.push_back(static_cast<Atom>(cm.data.l[i]));
+                }
+            }
+        }
+        for (const Atom t : drop_.types) {
+            if (t == p.xdnd[X11Platform::kUriList]) {
+                drop_.formats |= VX_DRAG_FORMAT_FILES;
+            } else if (t == p.utf8_string || t == p.xdnd[X11Platform::kTextPlainUtf8] ||
+                       t == p.xdnd[X11Platform::kTextPlain] || t == XA_STRING) {
+                drop_.formats |= VX_DRAG_FORMAT_TEXT;
+            }
+        }
+        for (const Atom a : read_atom_list(d, source, p.xdnd[X11Platform::kXdndActionList])) {
+            drop_.allowed |= p.action_from_atom(a);
+        }
+        return true;
+    }
+    if (cm.message_type == p.xdnd[X11Platform::kXdndPosition]) {
+        if (source != drop_.source || drop_.dropping) {
+            return true;
+        }
+        const int root_x = static_cast<int>((static_cast<unsigned long>(cm.data.l[2]) >> 16U) & 0xFFFFU);
+        const int root_y = static_cast<int>(static_cast<unsigned long>(cm.data.l[2]) & 0xFFFFU);
+        int x = 0;
+        int y = 0;
+        Window child = 0;
+        XTranslateCoordinates(d, p.root(), xid_, root_x, root_y, &x, &y, &child);
+        drop_.position = logical(x, y);
+        const uint32_t requested = p.action_from_atom(static_cast<Atom>(cm.data.l[4]));
+        const uint32_t allowed = drop_.allowed | requested;
+        drop_.allowed = allowed != 0U ? allowed : static_cast<uint32_t>(VX_DRAG_ACTION_COPY);
+        if ((drop_.formats & window_->drop_formats) == 0U) {
+            send_status(); // refuses: the window is not drag_inside
+            return true;
+        }
+        post_drag(window_, drop_.entered ? VX_EVENT_DRAG_OVER : VX_EVENT_DRAG_ENTER, drop_.position, drop_.formats,
+                  drop_.allowed, 0);
+        drop_.entered = true;
+        send_status();
+        return true;
+    }
+    if (cm.message_type == p.xdnd[X11Platform::kXdndLeave]) {
+        if (source == drop_.source && !drop_.dropping) {
+            if (drop_.entered) {
+                post_drag(window_, VX_EVENT_DRAG_LEAVE, drop_.position, drop_.formats, drop_.allowed, 0);
+            }
+            drop_ = DropState{};
+        }
+        return true;
+    }
+    if (cm.message_type == p.xdnd[X11Platform::kXdndDrop]) {
+        if (source != drop_.source || drop_.dropping) {
+            return true;
+        }
+        if (!drop_.entered || effective_drop_action(*window_) == 0U) {
+            if (drop_.entered) {
+                post_drag(window_, VX_EVENT_DRAG_LEAVE, drop_.position, drop_.formats, drop_.allowed, 0);
+            }
+            drop_finish(false, 0);
+            return true;
+        }
+        drop_.dropping = true;
+        drop_.drop_time = drop_.version >= 1 ? static_cast<Time>(cm.data.l[2]) : CurrentTime;
+        // Read what the window accepts: the file list, then the best text.
+        const auto has = [this](Atom a) { return std::find(drop_.types.begin(), drop_.types.end(), a) != drop_.types.end(); };
+        if ((window_->drop_formats & VX_DRAG_FORMAT_FILES) != 0U && has(p.xdnd[X11Platform::kUriList])) {
+            drop_.to_read.push_back(p.xdnd[X11Platform::kUriList]);
+        }
+        if ((window_->drop_formats & VX_DRAG_FORMAT_TEXT) != 0U) {
+            for (const Atom t : {p.utf8_string, p.xdnd[X11Platform::kTextPlainUtf8], p.xdnd[X11Platform::kTextPlain],
+                                 static_cast<Atom>(XA_STRING)}) {
+                if (has(t)) {
+                    drop_.to_read.push_back(t);
+                    break;
+                }
+            }
+        }
+        drop_read_next();
+        return true;
+    }
+    return false;
+}
+
+// ---- XDND source ---------------------------------------------------------------------
+
+vx_result X11Window::start_drag(const DragPayload &payload, uint32_t actions) {
+    Display *d = platform_.display();
+    X11Platform &p = platform_;
+    if (src_.active || p.drag_source != nullptr) {
+        return VX_ERROR_INVALID_STATE;
+    }
+    src_ = DragSource{};
+    src_.payload = payload;
+    src_.allowed = actions;
+    if (!payload.files.empty()) {
+        src_.types.push_back(p.xdnd[X11Platform::kUriList]);
+        src_.uri_list = uri_list_from_paths(payload.files);
+    }
+    if (payload.has_text) {
+        src_.types.push_back(p.utf8_string);
+        src_.types.push_back(p.xdnd[X11Platform::kTextPlainUtf8]);
+        src_.types.push_back(p.xdnd[X11Platform::kTextPlain]);
+        src_.types.push_back(XA_STRING);
+    }
+    XChangeProperty(d, xid_, p.xdnd[X11Platform::kXdndTypeList], XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(src_.types.data()), static_cast<int>(src_.types.size()));
+    std::vector<Atom> action_atoms;
+    for (const uint32_t a : {static_cast<uint32_t>(VX_DRAG_ACTION_COPY), static_cast<uint32_t>(VX_DRAG_ACTION_MOVE),
+                             static_cast<uint32_t>(VX_DRAG_ACTION_LINK)}) {
+        if ((actions & a) != 0U) {
+            action_atoms.push_back(p.atom_from_action(a));
+        }
+    }
+    XChangeProperty(d, xid_, p.xdnd[X11Platform::kXdndActionList], XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(action_atoms.data()),
+                    static_cast<int>(action_atoms.size()));
+    src_.time = last_time_;
+    XSetSelectionOwner(d, p.xdnd[X11Platform::kXdndSelection], xid_, src_.time);
+    if (XGetSelectionOwner(d, p.xdnd[X11Platform::kXdndSelection]) != xid_) {
+        src_ = DragSource{};
+        return VX_ERROR_PLATFORM;
+    }
+    const int grab = XGrabPointer(d, xid_, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                                  GrabModeAsync, GrabModeAsync, None, platform_.cursor(VX_HIT_CLIENT), src_.time);
+    if (grab != GrabSuccess) {
+        src_ = DragSource{};
+        return VX_ERROR_INVALID_STATE; // no button held (the press ended already)
+    }
+    XGrabKeyboard(d, xid_, False, GrabModeAsync, GrabModeAsync, src_.time);
+    src_.active = true;
+    p.drag_source = this;
+    // Report the drag at the pointer's current place at once.
+    Window root = 0;
+    Window child = 0;
+    int rx = 0;
+    int ry = 0;
+    int wx = 0;
+    int wy = 0;
+    unsigned int mask = 0;
+    if (XQueryPointer(d, xid_, &root, &child, &rx, &ry, &wx, &wy, &mask) != False) {
+        source_motion(rx, ry, src_.time, x_modifiers(mask));
+    }
+    XFlush(d);
+    return VX_OK;
+}
+
+Window X11Window::find_xdnd_target(int root_x, int root_y, int &version, Window &proxy) {
+    Display *d = platform_.display();
+    const Atom aware = platform_.xdnd[X11Platform::kXdndAware];
+    Window w = platform_.root();
+    for (int depth = 0; depth < 16; ++depth) {
+        Window child = 0;
+        int x = 0;
+        int y = 0;
+        if (XTranslateCoordinates(d, platform_.root(), w, root_x, root_y, &x, &y, &child) == False || child == None) {
+            return None;
+        }
+        w = child;
+        const int v = xdnd_version(d, w, aware);
+        if (v >= 3) {
+            version = v;
+            proxy = w;
+            // XdndProxy: messages go to the proxy window instead.
+            Atom type = 0;
+            int format = 0;
+            unsigned long count = 0;
+            unsigned long after = 0;
+            unsigned char *data = nullptr;
+            if (XGetWindowProperty(d, w, platform_.xdnd[X11Platform::kXdndProxy], 0, 1, False, XA_WINDOW, &type,
+                                   &format, &count, &after, &data) == Success &&
+                data != nullptr) {
+                if (format == 32 && count == 1) {
+                    proxy = static_cast<Window>(reinterpret_cast<const unsigned long *>(data)[0]);
+                }
+                XFree(data);
+            }
+            return w;
+        }
+    }
+    return None;
+}
+
+void X11Window::source_leave_target() {
+    if (src_.target != 0) {
+        send_xdnd(src_.target, platform_.xdnd[X11Platform::kXdndLeave], 0, 0, 0, 0);
+    }
+    src_.target = 0;
+    src_.target_window = 0;
+    src_.target_version = 0;
+    src_.accepted = false;
+    src_.target_action = 0;
+    src_.waiting_status = false;
+    src_.position_queued = false;
+}
+
+void X11Window::source_send_position() {
+    if (src_.target == 0) {
+        return;
+    }
+    // Shift moves, Ctrl copies, as in GTK and Qt; otherwise copy when allowed.
+    uint32_t action = (src_.allowed & VX_DRAG_ACTION_COPY) != 0U ? VX_DRAG_ACTION_COPY : VX_DRAG_ACTION_MOVE;
+    if ((src_.queued_modifiers & VX_MOD_SHIFT) != 0U && (src_.allowed & VX_DRAG_ACTION_MOVE) != 0U) {
+        action = VX_DRAG_ACTION_MOVE;
+    }
+    if ((src_.allowed & (VX_DRAG_ACTION_COPY | VX_DRAG_ACTION_MOVE)) == 0U) {
+        action = VX_DRAG_ACTION_LINK;
+    }
+    send_xdnd(src_.target, platform_.xdnd[X11Platform::kXdndPosition], 0,
+              (static_cast<long>(src_.queued_x) << 16) | (static_cast<long>(src_.queued_y) & 0xFFFF),
+              static_cast<long>(src_.queued_time), static_cast<long>(platform_.atom_from_action(action)));
+    src_.position_queued = false;
+    src_.waiting_status = true;
+    XFlush(platform_.display());
+}
+
+void X11Window::source_motion(int root_x, int root_y, Time t, uint32_t modifiers) {
+    int version = 0;
+    Window proxy = None;
+    const Window target = find_xdnd_target(root_x, root_y, version, proxy);
+    if (target != src_.target_window) {
+        source_leave_target();
+        if (target != None) {
+            src_.target_window = target;
+            src_.target = proxy;
+            src_.target_version = std::min(version, 5);
+            long types[3] = {0, 0, 0};
+            for (size_t i = 0; i < src_.types.size() && i < 3; ++i) {
+                types[i] = static_cast<long>(src_.types[i]);
+            }
+            const long flags = (static_cast<long>(src_.target_version) << 24) | (src_.types.size() > 3 ? 1L : 0L);
+            send_xdnd(src_.target, platform_.xdnd[X11Platform::kXdndEnter], flags, types[0], types[1], types[2]);
+        }
+    }
+    src_.queued_x = root_x;
+    src_.queued_y = root_y;
+    src_.queued_time = t;
+    src_.queued_modifiers = modifiers;
+    src_.position_queued = true;
+    if (!src_.waiting_status) {
+        source_send_position();
+    }
+    XFlush(platform_.display());
+}
+
+void X11Window::source_end(uint32_t action) {
+    Display *d = platform_.display();
+    if (!src_.dropped) {
+        source_leave_target();
+        XUngrabPointer(d, CurrentTime);
+        XUngrabKeyboard(d, CurrentTime);
+    }
+    src_ = DragSource{};
+    if (platform_.drag_source == this) {
+        platform_.drag_source = nullptr;
+    }
+    XFlush(d);
+    finish_self_drag(action);
+}
+
+void X11Window::cancel_drag() {
+    if (src_.active) {
+        source_end(VX_DRAG_ACTION_NONE);
+    }
+}
+
+void X11Window::serve_xdnd_selection(const XSelectionRequestEvent &req) {
+    Display *d = platform_.display();
+    X11Platform &p = platform_;
+    XSelectionEvent reply{};
+    reply.type = SelectionNotify;
+    reply.display = req.display;
+    reply.requestor = req.requestor;
+    reply.selection = req.selection;
+    reply.target = req.target;
+    reply.time = req.time;
+    reply.property = None;
+    const Atom property = req.property != None ? req.property : req.target;
+    const DragPayload &data = src_.payload;
+    if (src_.active || src_.dropped) {
+        if (req.target == p.xdnd[X11Platform::kTargetsAtom]) {
+            std::vector<Atom> targets = src_.types;
+            targets.push_back(p.xdnd[X11Platform::kTargetsAtom]);
+            XChangeProperty(d, req.requestor, property, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(targets.data()), static_cast<int>(targets.size()));
+            reply.property = property;
+        } else if (req.target == p.xdnd[X11Platform::kUriList] && !data.files.empty()) {
+            XChangeProperty(d, req.requestor, property, req.target, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(src_.uri_list.data()),
+                            static_cast<int>(src_.uri_list.size()));
+            reply.property = property;
+        } else if (data.has_text && (req.target == p.utf8_string || req.target == p.xdnd[X11Platform::kTextPlainUtf8] ||
+                                     req.target == p.xdnd[X11Platform::kTextPlain] || req.target == XA_STRING)) {
+            std::string latin;
+            const std::string *send = &data.text;
+            if (req.target == XA_STRING || req.target == p.xdnd[X11Platform::kTextPlain]) {
+                for (const char ch : data.text) {
+                    const auto c = static_cast<unsigned char>(ch);
+                    if (c < 0x80U) {
+                        latin.push_back(static_cast<char>(c));
+                    } else if ((c & 0xC0U) == 0xC0U) {
+                        latin.push_back('?');
+                    }
+                }
+                send = &latin;
+            }
+            XChangeProperty(d, req.requestor, property, req.target, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(send->data()), static_cast<int>(send->size()));
+            reply.property = property;
+        }
+    }
+    XEvent out{};
+    out.xselection = reply;
+    XSendEvent(d, req.requestor, False, NoEventMask, &out);
+    XFlush(d);
 }
 
 } // namespace

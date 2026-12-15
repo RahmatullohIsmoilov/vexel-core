@@ -12,6 +12,8 @@
 #include "window_impl.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +70,44 @@ bool is_registered_locked(const vx_window *window) {
     return std::find(loop.windows.begin(), loop.windows.end(), window) != loop.windows.end();
 }
 
+void wake_platform() {
+    EventLoop &loop = EventLoop::instance();
+    Platform *platform = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(loop.mutex);
+        loop.wake_requested = true;
+        platform = loop.platform.get();
+    }
+    loop.wakeup.notify_all();
+    if (platform != nullptr) {
+        platform->wake();
+    }
+}
+
+bool post_task(vx_loop_task_fn fn, void *userdata) {
+    EventLoop &loop = EventLoop::instance();
+    {
+        std::lock_guard<std::mutex> lock(loop.mutex);
+        try {
+            loop.tasks.push_back(LoopTask{fn, userdata});
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    }
+    wake_platform();
+    return true;
+}
+
+void add_keep_alive(int delta) {
+    EventLoop &loop = EventLoop::instance();
+    std::lock_guard<std::mutex> lock(loop.mutex);
+    if (delta < 0 && loop.keep_alive < static_cast<uint32_t>(-delta)) {
+        loop.keep_alive = 0;
+    } else {
+        loop.keep_alive = static_cast<uint32_t>(static_cast<int64_t>(loop.keep_alive) + delta);
+    }
+}
+
 namespace {
 
 vx_irect full_damage(const vx_window &w) { return vx_irect{0, 0, w.pixel_width, w.pixel_height}; }
@@ -121,20 +161,6 @@ uint32_t open_count_locked(const EventLoop &loop) {
                                                [](const vx_window *w) { return !w->closed; }));
 }
 
-void wake_platform() {
-    EventLoop &loop = EventLoop::instance();
-    Platform *platform = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(loop.mutex);
-        loop.wake_requested = true;
-        platform = loop.platform.get();
-    }
-    loop.wakeup.notify_all();
-    if (platform != nullptr) {
-        platform->wake();
-    }
-}
-
 struct DispatchScope {
     EventLoop &loop;
     explicit DispatchScope(EventLoop &l) : loop(l) { ++loop.dispatch_depth; }
@@ -152,9 +178,12 @@ bool dispatch_pending(bool pump) {
         loop.platform->pump();
     }
     std::vector<vx_event> events;
+    std::vector<LoopTask> tasks;
     {
         std::lock_guard<std::mutex> lock(loop.mutex);
         loop.wake_requested = false;
+        tasks.assign(loop.tasks.begin(), loop.tasks.end());
+        loop.tasks.clear();
         for (vx_window *w : loop.windows) {
             if (w->closed) {
                 w->queue.clear();
@@ -198,6 +227,11 @@ bool dispatch_pending(bool pump) {
         }
     }
 
+    // A drag between two windows of the process queues DROP on the target
+    // and DRAG_FINISHED on the source together: the target hears of the drop
+    // before the source hears that its drag ended, whatever the window order.
+    std::stable_partition(events.begin(), events.end(),
+                          [](const vx_event &ev) { return ev.type != VX_EVENT_DRAG_FINISHED; });
     for (const vx_event &ev : events) {
         vx_event_fn callback = nullptr;
         void *userdata = nullptr;
@@ -216,9 +250,12 @@ bool dispatch_pending(bool pump) {
             callback(&ev, userdata);
         }
     }
+    for (const LoopTask &t : tasks) {
+        t.fn(t.userdata);
+    }
 
     std::lock_guard<std::mutex> lock(loop.mutex);
-    return open_count_locked(loop) > 0;
+    return open_count_locked(loop) > 0 || loop.keep_alive > 0;
 }
 
 bool valid_rect(const vx_rect &r) {
@@ -268,6 +305,23 @@ std::unique_ptr<Platform> select_platform() {
 }
 
 } // namespace
+
+Platform *ensure_platform() {
+    EventLoop &loop = EventLoop::instance();
+    {
+        std::lock_guard<std::mutex> lock(loop.mutex);
+        if (loop.platform) {
+            return loop.platform.get();
+        }
+    }
+    auto platform = select_platform();
+    if (!platform) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(loop.mutex);
+    loop.platform = std::move(platform);
+    return loop.platform.get();
+}
 
 vx_event make_event(vx_window *w, uint32_t type) {
     vx_event ev{};
@@ -527,9 +581,11 @@ void dispatch_now() {
     dispatch_pending(false);
 }
 
+void dispatch_nested() { dispatch_pending(false); }
+
 bool has_pending_locked() {
     const EventLoop &loop = EventLoop::instance();
-    if (loop.wake_requested) {
+    if (loop.wake_requested || !loop.tasks.empty()) {
         return true;
     }
     return std::any_of(loop.windows.begin(), loop.windows.end(), [](const vx_window *w) {
@@ -568,12 +624,15 @@ vx_result vx_window_create(const vx_window_desc *desc, vx_window **out_window) {
         return VX_ERROR_INVALID_ARGUMENT;
     }
     *out_window = nullptr;
-    if (desc == nullptr || desc->struct_size < sizeof(vx_window_desc) || desc->width <= 0 ||
+    // Phase 4 callers pass the struct without `owner`.
+    constexpr size_t kPhase4DescSize = offsetof(vx_window_desc, owner);
+    if (desc == nullptr || desc->struct_size < kPhase4DescSize || desc->width <= 0 ||
         desc->height <= 0 || desc->width > 16384 || desc->height > 16384 ||
         desc->chrome > VX_CHROME_LINUX) {
         return VX_ERROR_INVALID_ARGUMENT;
     }
 
+    const bool owner_given = desc->struct_size >= offsetof(vx_window_desc, owner) + sizeof(vx_window *);
     std::unique_ptr<vx_window> window(new (std::nothrow) vx_window());
     if (!window) {
         return VX_ERROR_OUT_OF_MEMORY;
@@ -591,13 +650,15 @@ vx_result vx_window_create(const vx_window_desc *desc, vx_window **out_window) {
             window->flags |= VX_WINDOW_BORDERLESS;
         }
 
-        if (!loop.platform) {
-            auto platform = vexel::window::select_platform();
-            if (!platform) {
-                return VX_ERROR_UNSUPPORTED; // forced backend not available
-            }
+        if (vexel::window::ensure_platform() == nullptr) {
+            return VX_ERROR_UNSUPPORTED; // forced backend not available
+        }
+        if (owner_given && desc->owner != nullptr) {
             std::lock_guard<std::mutex> lock(loop.mutex);
-            loop.platform = std::move(platform);
+            if (!vexel::window::is_registered_locked(desc->owner)) {
+                return VX_ERROR_INVALID_ARGUMENT;
+            }
+            window->owner = desc->owner;
         }
         const vx_result r = loop.platform->create_window(*window, *desc);
         if (r != VX_OK) {
@@ -624,14 +685,28 @@ void vx_window_destroy(vx_window *window) {
     }
     std::unique_ptr<vx_window> owner(window); // reclaim ownership
     EventLoop &loop = EventLoop::instance();
+    std::vector<vx_window *> owned;
     {
         std::lock_guard<std::mutex> lock(loop.mutex);
         auto it = std::find(loop.windows.begin(), loop.windows.end(), window);
         if (it != loop.windows.end()) {
             loop.windows.erase(it);
         }
+        for (vx_window *w : loop.windows) {
+            if (w->owner == window) {
+                owned.push_back(w);
+            }
+        }
         loop.wake_requested = true;
     }
+    // Windows it owned become top-level windows.
+    for (vx_window *w : owned) {
+        w->owner = nullptr;
+        if (w->native) {
+            w->native->apply_owner();
+        }
+    }
+    vexel::window::window_destroyed_dnd(window);
     owner->native.reset(); // OS teardown may call back into post_* helpers
     loop.wakeup.notify_all();
 }
@@ -1163,13 +1238,25 @@ bool vx_wait_events(uint32_t timeout_ms) {
     bool pending = false;
     {
         std::lock_guard<std::mutex> lock(loop.mutex);
-        if (vexel::window::open_count_locked(loop) == 0) {
+        if (vexel::window::open_count_locked(loop) == 0 && loop.keep_alive == 0) {
             return false;
         }
         pending = vexel::window::has_pending_locked();
     }
-    if (!pending && timeout_ms > 0 && loop.platform) {
-        loop.platform->wait(timeout_ms);
+    if (!pending && timeout_ms > 0) {
+        if (loop.platform) {
+            loop.platform->wait(timeout_ms);
+        } else {
+            // No backend yet (a tray icon before any window on Linux): the
+            // condition variable that every wake also signals.
+            std::unique_lock<std::mutex> lock(loop.mutex);
+            auto ready = [] { return vexel::window::has_pending_locked(); };
+            if (timeout_ms == VX_WAIT_FOREVER) {
+                loop.wakeup.wait(lock, ready);
+            } else {
+                loop.wakeup.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready);
+            }
+        }
     }
     return vexel::window::dispatch_pending(true);
 }
@@ -1180,6 +1267,49 @@ uint32_t vx_window_open_count(void) {
     EventLoop &loop = EventLoop::instance();
     std::lock_guard<std::mutex> lock(loop.mutex);
     return vexel::window::open_count_locked(loop);
+}
+
+vx_result vx_window_set_owner(vx_window *window, vx_window *owner) {
+    if (window == nullptr || owner == window) {
+        return VX_ERROR_INVALID_ARGUMENT;
+    }
+    EventLoop &loop = EventLoop::instance();
+    {
+        std::lock_guard<std::mutex> lock(loop.mutex);
+        if (owner != nullptr && !vexel::window::is_registered_locked(owner)) {
+            return VX_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    // No cycles: `window` must not be among the owners of `owner`.
+    for (const vx_window *o = owner; o != nullptr; o = o->owner) {
+        if (o == window) {
+            return VX_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (window->owner == owner) {
+        return VX_OK;
+    }
+    window->owner = owner;
+    if (window->native) {
+        window->native->apply_owner();
+    }
+    return VX_OK;
+}
+
+vx_window *vx_window_get_owner(const vx_window *window) { return window != nullptr ? window->owner : nullptr; }
+
+vx_result vx_loop_post(vx_loop_task_fn task, void *userdata) {
+    if (task == nullptr) {
+        return VX_ERROR_INVALID_ARGUMENT;
+    }
+    return vexel::window::post_task(task, userdata) ? VX_OK : VX_ERROR_OUT_OF_MEMORY;
+}
+
+void vx_loop_retain(void) { vexel::window::add_keep_alive(1); }
+
+void vx_loop_release(void) {
+    vexel::window::add_keep_alive(-1);
+    vexel::window::wake_platform(); // a waiting loop may have to return false now
 }
 
 } // extern "C"

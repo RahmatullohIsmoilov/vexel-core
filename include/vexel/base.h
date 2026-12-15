@@ -104,7 +104,9 @@ enum vx_result_code {
     VX_ERROR_ALREADY_EXISTS = -8,
     VX_ERROR_NOT_FOUND = -9,
     VX_ERROR_INVALID_STATE = -10,
-    VX_ERROR_LIMIT_REACHED = -11
+    VX_ERROR_LIMIT_REACHED = -11,
+    /* The user dismissed a dialog, or an operation was cancelled. */
+    VX_ERROR_CANCELLED = -12
 };
 
 #define VX_SUCCEEDED(r) ((r) >= 0)

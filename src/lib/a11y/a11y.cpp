@@ -1056,6 +1056,71 @@ vx_result vx_a11y_node_remove(vx_a11y_node *node) {
     return VX_OK;
 }
 
+vx_result vx_a11y_node_move(vx_a11y_node *node, vx_a11y_node *new_parent, size_t index) {
+    if (node == nullptr || new_parent == nullptr || node->parent == nullptr) {
+        return VX_ERROR_INVALID_ARGUMENT;
+    }
+    vx_a11y_tree &from = *node->tree;
+    vx_a11y_tree &to = *new_parent->tree;
+    std::unique_lock<std::mutex> lock_from(from.mutex, std::defer_lock);
+    std::unique_lock<std::mutex> lock_to(to.mutex, std::defer_lock);
+    if (&from == &to) {
+        lock_from.lock();
+    } else {
+        std::lock(lock_from, lock_to);
+    }
+    for (const vx_a11y_node *p = new_parent; p != nullptr; p = p->parent) {
+        if (p == node) {
+            return VX_ERROR_INVALID_ARGUMENT; // into its own subtree
+        }
+    }
+    // Everything that can fail first.
+    std::vector<vx_a11y_node *> subtree;
+    try {
+        subtree.push_back(node);
+        for (size_t i = 0; i < subtree.size(); ++i) {
+            for (vx_a11y_node *c : subtree[i]->children) {
+                subtree.push_back(c);
+            }
+        }
+        new_parent->children.reserve(new_parent->children.size() + 1);
+        from.dirty.reserve(from.dirty.size() + 2);
+        to.dirty.reserve(to.dirty.size() + subtree.size() + 2);
+        if (&from != &to) {
+            to.nodes.reserve(to.nodes.size() + subtree.size());
+        }
+    } catch (const std::bad_alloc &) {
+        return VX_ERROR_OUT_OF_MEMORY;
+    }
+    vx_a11y_node *old_parent = node->parent;
+    auto &siblings = old_parent->children;
+    siblings.erase(std::remove(siblings.begin(), siblings.end(), node), siblings.end());
+    from.mark(old_parent);
+    if (&from != &to) {
+        for (vx_a11y_node *n : subtree) {
+            auto it = from.nodes.find(n->id);
+            std::unique_ptr<vx_a11y_node> owned = std::move(it->second);
+            from.nodes.erase(it); // its stale dirty id is skipped when publishing
+            if (from.focus == n->id) {
+                from.focus = 0;
+                from.focus_dirty = true;
+            }
+            n->tree = &to;
+            n->id = to.next_id++;
+            n->dirty = false;
+            to.nodes.emplace(n->id, std::move(owned)); // reserved: cannot throw
+            to.mark(n);
+        }
+    } else {
+        to.mark(node);
+    }
+    node->parent = new_parent;
+    auto &kids = new_parent->children;
+    kids.insert(kids.begin() + static_cast<std::ptrdiff_t>(std::min(index, kids.size())), node);
+    to.mark(new_parent);
+    return VX_OK;
+}
+
 vx_a11y_node_id vx_a11y_node_get_id(const vx_a11y_node *node) { return node != nullptr ? node->id : 0; }
 
 uint32_t vx_a11y_node_get_role(const vx_a11y_node *node) {

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 The VexelUI Authors
 
-set(VEXEL_PUBLIC_HEADERS base window render text layout a11y ui vexel)
+set(VEXEL_PUBLIC_HEADERS base window desktop render text layout a11y ui vexel)
 set(gen_dir "${CMAKE_CURRENT_BINARY_DIR}/header_check")
 
 # ---------------------------------------------------------------------------
@@ -71,6 +71,34 @@ add_test(NAME test_window_standalone.scale150 COMMAND test_window_standalone)
 set_tests_properties(test_window_standalone.scale150 PROPERTIES
     TIMEOUT 60
     ENVIRONMENT "${VEXEL_TEST_ENV};VEXEL_SCALE=1.5")
+# Phase 5 desktop integration, Layer 1 only: owned windows, loop tasks,
+# drag and drop between windows, and every service missing (no session bus).
+vexel_add_test(test_desktop_window SOURCES test_desktop_window.cpp LIBS vexel-window)
+# Linux: the D-Bus and helper paths end to end on a private session bus:
+# no services, a fake zenity, then mock portal / tray host / notification
+# services (tools/mock_desktop links vexel-window's private D-Bus client, so
+# it needs the static library).
+if(UNIX AND NOT APPLE AND NOT BUILD_SHARED_LIBS)
+    find_program(VEXEL_DBUS_RUN_SESSION dbus-run-session)
+    add_executable(mock_desktop tools/mock_desktop.cpp)
+    target_include_directories(mock_desktop PRIVATE "${PROJECT_SOURCE_DIR}/src/lib/window")
+    target_link_libraries(mock_desktop PRIVATE vexel-window)
+    vexel_configure_target(mock_desktop)
+    add_executable(test_desktop_dbus test_desktop_dbus.cpp)
+    target_link_libraries(test_desktop_dbus PRIVATE vexel-window)
+    target_include_directories(test_desktop_dbus PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(test_desktop_dbus PRIVATE "VEXEL_MOCK_DESKTOP=\"$<TARGET_FILE:mock_desktop>\"")
+    add_dependencies(test_desktop_dbus mock_desktop)
+    vexel_configure_target(test_desktop_dbus)
+    if(VEXEL_DBUS_RUN_SESSION)
+        add_test(NAME test_desktop_dbus COMMAND ${VEXEL_DBUS_RUN_SESSION} -- $<TARGET_FILE:test_desktop_dbus>)
+    else()
+        add_test(NAME test_desktop_dbus COMMAND test_desktop_dbus)
+    endif()
+    set_tests_properties(test_desktop_dbus PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "${VEXEL_TEST_ENV}")
+endif()
 vexel_add_test(test_render SOURCES test_render.cpp LIBS vexel-render)
 vexel_add_test(test_layout SOURCES test_layout.cpp LIBS vexel-layout)
 
@@ -121,6 +149,9 @@ set_tests_properties(bench_long_document.scale2 PROPERTIES LABELS bench TIMEOUT 
 if(VEXEL_BUILD_FRAMEWORK)
     vexel_add_test(test_plugins SOURCES test_plugins.cpp LIBS vexel-ui)
     vexel_add_test(test_framework SOURCES test_framework.cpp LIBS vexel-ui)
+    # Phase 5 in Framework mode: windows, reparenting, pop-outs, widget drag
+    # and drop (pointer, keyboard, OS), built-in dialogs, last-window quit.
+    vexel_add_test(test_desktop_ui SOURCES test_desktop_ui.cpp LIBS vexel-ui)
     vexel_add_test(test_widget_pack SOURCES test_widget_pack.cpp LIBS vexel-ui)
 
     # Section 5.1 budgets for Layer 2 (see bench_framework.cpp): every frame
@@ -316,6 +347,13 @@ if(WIN32)
     add_test(NAME native.chrome.win32 COMMAND test_chrome_win32)
     set_tests_properties(native.chrome.win32 PROPERTIES
         LABELS native TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    # Phase 5: dialogs, tray, toasts, owned windows and OLE drag and drop
+    # (SendInput, only onto the test's own windows and its "foreign app").
+    vexel_add_native_test(test_desktop_win32 SOURCES native/test_desktop_win32.cpp
+        LIBS user32 ole32 shell32 comctl32)
+    add_test(NAME native.desktop.win32 COMMAND test_desktop_win32)
+    set_tests_properties(native.desktop.win32 PROPERTIES
+        LABELS native TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
     # WM_CHAR and IMM32 compositions, posted to the test's own window only.
     vexel_add_native_test(test_text_input_win32 SOURCES native/test_text_input_win32.cpp LIBS user32 imm32)
     add_test(NAME native.text_input.win32 COMMAND test_text_input_win32)
@@ -412,6 +450,14 @@ elseif(VEXEL_HAVE_X11 AND X11_XTest_FOUND)
             LABELS native TIMEOUT 300 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
             ENVIRONMENT "VEXEL_WINDOW_BACKEND=x11;VEXEL_SCALE=${scale}")
     endforeach()
+    # Phase 5: XDND between the app's windows, from and to another X client.
+    vexel_add_native_test(test_dnd_x11 SOURCES native/test_dnd_x11.cpp)
+    target_include_directories(test_dnd_x11 SYSTEM PRIVATE ${X11_INCLUDE_DIR})
+    target_link_libraries(test_dnd_x11 PRIVATE ${X11_LIBRARIES} ${X11_XTest_LIB})
+    add_test(NAME native.dnd.x11 COMMAND sh "${x11_session}" nowm $<TARGET_FILE:test_dnd_x11>)
+    set_tests_properties(native.dnd.x11 PROPERTIES
+        LABELS native TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+        ENVIRONMENT "VEXEL_WINDOW_BACKEND=x11")
     # Typed text, non-Latin keysyms and dead-key composition through XIM.
     vexel_add_native_test(test_text_input_x11 SOURCES native/test_text_input_x11.cpp)
     target_include_directories(test_text_input_x11 SYSTEM PRIVATE ${X11_INCLUDE_DIR})
@@ -553,6 +599,16 @@ if(VEXEL_HAVE_WAYLAND AND NOT WIN32)
     set_tests_properties(native.chrome.wayland.sway native.chrome.wayland.weston.scale1
                          native.chrome.wayland.weston.scale2 PROPERTIES
         LABELS native TIMEOUT 240 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+
+    # Phase 5: wl_data_device drag and drop between the app's windows and
+    # with another process (the same test run with --peer), and owned windows.
+    vexel_add_native_test(test_dnd_wayland SOURCES native/test_dnd_wayland.cpp
+        ${wlr-virtual-pointer-unstable-v1_src})
+    target_include_directories(test_dnd_wayland SYSTEM PRIVATE "${vp_gen}")
+    vexel_link_system(test_dnd_wayland vexel_wayland_client)
+    add_test(NAME native.dnd.wayland.sway COMMAND sh "${wl_session}" sway $<TARGET_FILE:test_dnd_wayland>)
+    set_tests_properties(native.dnd.wayland.sway PROPERTIES
+        LABELS native TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
     # Typed text (xkbcommon), key repeat and text-input-v3 IME under sway,
     # with a virtual keyboard and a stand-in input method.

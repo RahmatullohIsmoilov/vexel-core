@@ -136,6 +136,9 @@ class Win32Window final : public NativeWindow {
 
     ~Win32Window() override {
         if (hwnd_ != nullptr) {
+            if (drop_registered_) {
+                win32_set_drop_target(hwnd_, window_, false);
+            }
             SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
             DestroyWindow(hwnd_);
         }
@@ -196,6 +199,9 @@ class Win32Window final : public NativeWindow {
             AdjustWindowRectExForDpi(&rect, style_, FALSE, ex_style, dpi);
         }
         apply_dwm_attributes();
+        if (window_->owner != nullptr) {
+            apply_owner();
+        }
         // Composing input methods stay off until an editable field enables
         // text input (vx_window_set_text_input_enabled). WM_CHAR still flows.
         ImmAssociateContextEx(hwnd_, nullptr, 0);
@@ -256,6 +262,55 @@ class Win32Window final : public NativeWindow {
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
+
+    // An owned window stays above its owner, minimizes with it and has no
+    // taskbar button of its own (GWLP_HWNDPARENT sets the owner of a
+    // top-level window; it is not a child window).
+    void apply_owner() override {
+        HWND owner = nullptr;
+        if (window_->owner != nullptr && window_->owner->native) {
+            owner = static_cast<Win32Window *>(window_->owner->native.get())->hwnd_;
+        }
+        SetWindowLongPtrW(hwnd_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
+        LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+        ex = owner != nullptr ? (ex & ~static_cast<LONG_PTR>(WS_EX_APPWINDOW)) : (ex | WS_EX_APPWINDOW);
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+
+    vx_result set_drop_target(uint32_t formats) override {
+        const bool want = formats != 0U;
+        if (want == drop_registered_) {
+            return VX_OK;
+        }
+        const vx_result r = win32_set_drop_target(hwnd_, window_, want);
+        if (r == VX_OK) {
+            drop_registered_ = want;
+        }
+        return r;
+    }
+
+    vx_result start_drag(const DragPayload &payload, uint32_t actions) override {
+        uint32_t action = VX_DRAG_ACTION_NONE;
+        const vx_result r = win32_do_drag(payload, actions, action);
+        if (r != VX_OK) {
+            return r;
+        }
+        // OLE swallowed the button release: end the press for the app.
+        if (buttons_down_ > 0) {
+            buttons_down_ = 0;
+            ReleaseCapture();
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd_, &pt);
+            post_button(client_logical(pt), VX_MOUSE_LEFT, false, 0U);
+        }
+        finish_self_drag(action);
+        return VX_OK;
+    }
+
+    void cancel_drag() override { win32_cancel_drag(); }
 
     void show() override { ShowWindow(hwnd_, SW_SHOW); }
     void minimize() override { ShowWindow(hwnd_, SW_MINIMIZE); }
@@ -691,6 +746,7 @@ class Win32Window final : public NativeWindow {
     bool tracking_leave_ = false;
     bool tracking_nc_leave_ = false;
     bool ime_enabled_ = false;
+    bool drop_registered_ = false;
     vx_rect caret_{0.0f, 0.0f, 0.0f, 0.0f};
     char16_t high_surrogate_ = 0;
     bool in_size_move_ = false;
@@ -971,6 +1027,7 @@ class Win32Platform final : public Platform {
   public:
     Win32Platform() = default;
     ~Win32Platform() override {
+        win32_ole_shutdown();
         if (wake_event_ != nullptr) {
             CloseHandle(wake_event_);
         }

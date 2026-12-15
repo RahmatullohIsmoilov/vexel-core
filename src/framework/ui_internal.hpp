@@ -29,6 +29,12 @@
 //   widget_spin_box.cpp   SpinBox (NumberInput)
 //   widget_text_area.cpp  TextArea
 //   widgets_pickers.cpp   DatePicker, ColorPicker
+//
+// Phase 5 desktop integration:
+//   desktop_ui.cpp        owned windows, moving widgets between windows,
+//                         pop-out windows, widget drag and drop (pointer,
+//                         OS hand-off, keyboard alternative)
+//   dialogs_ui.cpp        native dialogs with built-in fallbacks
 
 #pragma once
 
@@ -332,6 +338,12 @@ struct vx_widget {
     uint32_t binding_subs[4] = {0, 0, 0, 0};
     vx_widget *context_menu = nullptr; // non-owning
 
+    // ---- drag and drop (desktop_ui.cpp) -------------------------------------
+    vx_drag_source_desc drag_source{}; // provide == nullptr: not a source
+    uint32_t drop_formats = 0;         // 0: not a drop target
+    vx_drop_fn drop_fn = nullptr;
+    void *drop_userdata = nullptr;
+
     // ---- accessibility ------------------------------------------------------
     vx_a11y_node *a11y = nullptr; // owned by the window's tree
     virtual uint32_t a11y_role() const { return VX_A11Y_ROLE_GROUP; }
@@ -610,6 +622,26 @@ class UiWindow {
     void hide_tooltip();
     void cancel_tooltip_timer();
 
+    // Desktop integration (desktop_ui.cpp).
+    UiWindow *owner = nullptr;     // owned window: stays above it
+    vx_widget *drop_highlight = nullptr; // outlined drop target
+    vx_widget *os_drop_widget = nullptr; // target under an OS drag
+    uint32_t os_drop_answer = 0;
+    uint32_t native_drop_formats = 0; // vx_window_set_drop_target
+    vx_widget *drag_press = nullptr;  // drag source under a held button
+    vx_point drag_press_at{0.0f, 0.0f};
+    void set_drop_highlight(vx_widget *w);
+    void paint_drop_highlight(Painter &p);
+    void update_drop_formats();
+    bool handle_drag_event(const vx_event &ev); // VX_EVENT_DRAG_*, DROP, DRAG_FINISHED
+    bool drag_mouse_move(vx_point p);           // true: consumed by a widget drag
+    bool drag_mouse_button(const vx_event_mouse &m);
+    bool drag_key(const vx_event_key &k);
+    bool close_requested(); // docks pop-outs, runs on_close
+    std::function<void()> on_close;  // built-in dialogs: the close button answers
+    std::shared_ptr<void> attachment; // state that lives as long as the window
+    int input_blocked = 0;            // a built-in dialog owned by it is open
+
     // Event handling.
     bool handle_event(const vx_event &ev);
     bool handle_key(const vx_event_key &key);
@@ -700,6 +732,46 @@ struct App {
     std::map<FontKey, vx_font *> faces;      // resolved primary face -> font
     std::vector<vx_font *> owned_fonts;      // each font once
     vx_font *font(const std::string &family, float size, uint32_t weight);
+
+    // Desktop integration (desktop_ui.cpp). Declared before `windows` so
+    // they outlive the widgets that report to them while windows close.
+    struct PopOut {
+        vx_widget *widget = nullptr;   // the widget that moved
+        UiWindow *window = nullptr;    // the pop-out window
+        UiWindow *home_window = nullptr;
+        vx_widget *home_parent = nullptr; // where it docks back
+        size_t home_index = 0;
+        vx_rect home_size{0.0f, 0.0f, 0.0f, 0.0f};
+    };
+    std::vector<PopOut> popouts;
+    struct WidgetDrag {
+        bool active = false;
+        bool keyboard = false;
+        bool os = false;              // handed to the OS (vx_window_start_drag)
+        vx_widget *source = nullptr;
+        UiWindow *source_window = nullptr;
+        std::string text;
+        bool has_text = false;
+        std::vector<std::string> files;
+        uint32_t actions = 0;
+        uint32_t formats = 0;
+        // Pointer drags: the target under the pointer and its answer.
+        vx_widget *target = nullptr;
+        uint32_t answer = 0;
+        // Keyboard drags: accepting targets in focus order, and the current one.
+        std::vector<vx_widget *> candidates;
+        size_t current = 0;
+    };
+    WidgetDrag drag;
+    std::shared_ptr<int> life = std::make_shared<int>(0); // expires with the app
+    bool quit_on_last_window = true;
+    bool loop_retained = false;
+    std::vector<UiWindow *> closing_popouts; // destroyed after the event
+    void widget_gone(vx_widget *w);
+    void forget_in_drag(vx_widget *w);
+    void window_gone(UiWindow *w);
+    void end_drag(uint32_t action);
+    void destroy_closed_popouts();
 
     std::vector<std::unique_ptr<vx_ui_window>> windows;
     std::vector<std::unique_ptr<vx_signal>> signals;

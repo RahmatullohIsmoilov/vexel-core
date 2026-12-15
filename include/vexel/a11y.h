@@ -356,6 +356,15 @@ VX_A11Y_API vx_result vx_a11y_node_get_text_selection(const vx_a11y_node *node,
  * to the root. */
 VX_A11Y_API vx_result vx_a11y_node_remove(vx_a11y_node *node);
 
+/* Moves `node` and its descendants under `new_parent`, before child
+ * position `index` (SIZE_MAX: last), in the same tree or another one (a
+ * widget moved to another window). The handles stay valid; in another tree
+ * the moved nodes get new ids (read them again with vx_a11y_node_get_id).
+ * `new_parent` must not be inside the moved subtree; the root cannot move.
+ * If the focus was inside and the tree changes, it moves to the old tree's
+ * root. */
+VX_A11Y_API vx_result vx_a11y_node_move(vx_a11y_node *node, vx_a11y_node *new_parent, size_t index);
+
 /* Physical pixels per logical pixel (vx_surface_desc.dpi_scale); node
  * bounds are logical and scaled by this when published. attach takes the
  * initial value from the surface; call again on VX_EVENT_DPI_CHANGED. */

@@ -158,6 +158,15 @@ class WaylandWindow final : public NativeWindow {
     bool has_system_frame() const override { return system_frame_; }
     void outputs_changed() { update_integer_scale(); }
 
+    // Owned windows (xdg_toplevel.set_parent) and drag and drop (the
+    // protocol lives in the platform's wl_data_device).
+    void apply_owner() override;
+    vx_result set_drop_target(uint32_t formats) override;
+    vx_result start_drag(const DragPayload &payload, uint32_t actions) override;
+    void cancel_drag() override;
+    void drop_action_changed() override;
+    xdg_toplevel *toplevel() const { return toplevel_; }
+
     // Text input (zwp_text_input_v3): state kept here, protocol in the platform.
     void set_text_input(bool enabled, const vx_rect &caret) override;
     bool text_input_wanted() const { return text_input_; }
@@ -267,6 +276,9 @@ class WaylandPlatform final : public Platform {
             text_input_focus_ = nullptr;
             sync_text_input();
         }
+        if (dnd_window_ == w) {
+            dnd_window_ = nullptr;
+        }
     }
     WaylandWindow *find(wl_surface *surface) const {
         for (WaylandWindow *w : windows_) {
@@ -349,6 +361,19 @@ class WaylandPlatform final : public Platform {
     void on_source_send(wl_data_source *source, const char *mime, int fd);
     void on_source_cancelled(wl_data_source *source);
 
+    // Drag and drop (wl_data_device v3).
+    void on_offer_source_actions(wl_data_offer *offer, uint32_t actions);
+    void on_dnd_enter(uint32_t serial, wl_surface *surface, wl_fixed_t x, wl_fixed_t y, wl_data_offer *offer);
+    void on_dnd_motion(wl_fixed_t x, wl_fixed_t y);
+    void on_dnd_leave();
+    void on_dnd_drop();
+    void on_source_dnd_finished(wl_data_source *source);
+    void on_source_action(wl_data_source *source, uint32_t action);
+    void answer_dnd(WaylandWindow *w);
+    vx_result start_drag(WaylandWindow &w, const DragPayload &payload, uint32_t actions);
+    void cancel_drag();
+    uint32_t button_serial = 0; // latest pointer button press (drag source)
+
   private:
     void read_socket(int timeout_ms);
     void post_key(uint32_t key, bool pressed, bool repeat);
@@ -391,11 +416,25 @@ class WaylandPlatform final : public Platform {
     struct Offer {
         wl_data_offer *offer = nullptr;
         std::vector<std::string> mimes;
+        uint32_t source_actions = 0;
     };
     std::vector<Offer> offers_;               // announced, not yet destroyed
     wl_data_offer *selection_offer_ = nullptr; // the clipboard of another client
     wl_data_source *clip_source_ = nullptr;   // our clipboard, while we own it
     std::string clip_text_;
+
+    // The drag over one of our surfaces (target side).
+    wl_data_offer *dnd_offer_ = nullptr;
+    WaylandWindow *dnd_window_ = nullptr;
+    uint32_t dnd_serial_ = 0;
+    uint32_t dnd_formats_ = 0;
+    vx_point dnd_pos_{0.0f, 0.0f};
+    // The drag this process started (source side).
+    wl_data_source *drag_source_ = nullptr;
+    DragPayload drag_payload_;
+    uint32_t drag_action_ = 0; // the compositor's latest choice
+    bool receive(wl_data_offer *offer, const char *mime, std::string &out);
+    const Offer *find_offer(wl_data_offer *offer) const;
 
     zwp_text_input_v3 *text_input_ = nullptr;
     WaylandWindow *text_input_focus_ = nullptr; // surface the text input entered
@@ -491,6 +530,9 @@ const wl_pointer_listener kPointerListener = {
     .button = [](void *data, wl_pointer *, uint32_t serial, uint32_t, uint32_t button,
                  uint32_t state) {
         static_cast<WaylandPlatform *>(data)->input_serial = serial;
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            static_cast<WaylandPlatform *>(data)->button_serial = serial;
+        }
         static_cast<WaylandPlatform *>(data)->on_pointer_button(serial, button, state);
     },
     .axis = [](void *data, wl_pointer *, uint32_t, uint32_t axis, wl_fixed_t value) {
@@ -556,7 +598,9 @@ const wl_data_offer_listener kDataOfferListener = {
     .offer = [](void *data, wl_data_offer *offer, const char *mime) {
         static_cast<WaylandPlatform *>(data)->on_offer_mime(offer, mime);
     },
-    .source_actions = [](void *, wl_data_offer *, uint32_t) { noop(); },
+    .source_actions = [](void *data, wl_data_offer *offer, uint32_t actions) {
+        static_cast<WaylandPlatform *>(data)->on_offer_source_actions(offer, actions);
+    },
     .action = [](void *, wl_data_offer *, uint32_t) { noop(); },
 };
 
@@ -564,16 +608,13 @@ const wl_data_device_listener kDataDeviceListener = {
     .data_offer = [](void *data, wl_data_device *, wl_data_offer *offer) {
         static_cast<WaylandPlatform *>(data)->on_data_offer(offer);
     },
-    // Drag and drop is not supported: drop the offer it announced.
-    .enter = [](void *data, wl_data_device *, uint32_t, wl_surface *, wl_fixed_t, wl_fixed_t,
-                wl_data_offer *offer) {
-        if (offer != nullptr) {
-            static_cast<WaylandPlatform *>(data)->drop_offer(offer);
-        }
+    .enter = [](void *data, wl_data_device *, uint32_t serial, wl_surface *s, wl_fixed_t x, wl_fixed_t y,
+                wl_data_offer *offer) { static_cast<WaylandPlatform *>(data)->on_dnd_enter(serial, s, x, y, offer); },
+    .leave = [](void *data, wl_data_device *) { static_cast<WaylandPlatform *>(data)->on_dnd_leave(); },
+    .motion = [](void *data, wl_data_device *, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        static_cast<WaylandPlatform *>(data)->on_dnd_motion(x, y);
     },
-    .leave = [](void *, wl_data_device *) { noop(); },
-    .motion = [](void *, wl_data_device *, uint32_t, wl_fixed_t, wl_fixed_t) { noop(); },
-    .drop = [](void *, wl_data_device *) { noop(); },
+    .drop = [](void *data, wl_data_device *) { static_cast<WaylandPlatform *>(data)->on_dnd_drop(); },
     .selection = [](void *data, wl_data_device *, wl_data_offer *offer) {
         static_cast<WaylandPlatform *>(data)->on_selection(offer);
     },
@@ -588,8 +629,12 @@ const wl_data_source_listener kDataSourceListener = {
         static_cast<WaylandPlatform *>(data)->on_source_cancelled(source);
     },
     .dnd_drop_performed = [](void *, wl_data_source *) { noop(); },
-    .dnd_finished = [](void *, wl_data_source *) { noop(); },
-    .action = [](void *, wl_data_source *, uint32_t) { noop(); },
+    .dnd_finished = [](void *data, wl_data_source *source) {
+        static_cast<WaylandPlatform *>(data)->on_source_dnd_finished(source);
+    },
+    .action = [](void *data, wl_data_source *source, uint32_t action) {
+        static_cast<WaylandPlatform *>(data)->on_source_action(source, action);
+    },
 };
 
 const wl_seat_listener kSeatListener = {
@@ -666,6 +711,9 @@ vx_result WaylandWindow::create(const vx_window_desc &desc) {
         zxdg_toplevel_decoration_v1_add_listener(decoration_, &kDecorationListener, this);
     }
     apply_chrome();
+    if (window_->owner != nullptr) {
+        apply_owner();
+    }
     if (platform_.fractional_manager != nullptr && platform_.viewporter != nullptr) {
         fractional_ = wp_fractional_scale_manager_v1_get_fractional_scale(platform_.fractional_manager,
                                                                           surface_);
@@ -930,6 +978,9 @@ WaylandPlatform::~WaylandPlatform() {
     if (clip_source_ != nullptr) {
         wl_data_source_destroy(clip_source_);
     }
+    if (drag_source_ != nullptr) {
+        wl_data_source_destroy(drag_source_);
+    }
     for (Offer &o : offers_) {
         wl_data_offer_destroy(o.offer);
     }
@@ -1079,13 +1130,27 @@ void WaylandPlatform::on_selection(wl_data_offer *offer) {
 }
 
 void WaylandPlatform::on_source_send(wl_data_source *source, const char *mime, int fd) {
-    (void)mime; // every offered type is UTF-8 text
+    const std::string *text = nullptr;
+    std::string uris;
     if (source == clip_source_) {
+        text = &clip_text_; // every offered type is UTF-8 text
+    } else if (source == drag_source_ && mime != nullptr) {
+        if (std::strcmp(mime, "text/uri-list") == 0) {
+            try {
+                uris = uri_list_from_paths(drag_payload_.files);
+            } catch (const std::bad_alloc &) {
+            }
+            text = &uris;
+        } else {
+            text = &drag_payload_.text;
+        }
+    }
+    if (text != nullptr) {
         // The reader is another client: give it at most 500 ms.
         size_t done = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-        while (done < clip_text_.size()) {
-            const ssize_t n = write(fd, clip_text_.data() + done, clip_text_.size() - done);
+        while (done < text->size()) {
+            const ssize_t n = write(fd, text->data() + done, text->size() - done);
             if (n > 0) {
                 done += static_cast<size_t>(n);
                 continue;
@@ -1107,6 +1172,14 @@ void WaylandPlatform::on_source_send(wl_data_source *source, const char *mime, i
 }
 
 void WaylandPlatform::on_source_cancelled(wl_data_source *source) {
+    if (source == drag_source_) {
+        // Refused, cancelled, or replaced: the drag ended without a drop.
+        drag_source_ = nullptr;
+        drag_payload_ = DragPayload{};
+        wl_data_source_destroy(source);
+        finish_self_drag(VX_DRAG_ACTION_NONE);
+        return;
+    }
     if (source == clip_source_) {
         clip_source_ = nullptr;
         clip_text_.clear();
@@ -1168,34 +1241,7 @@ bool WaylandPlatform::get_clipboard(vx_window &window, std::string &out) {
     if (mime == nullptr) {
         return true; // no text in it
     }
-    int fds[2] = {-1, -1};
-    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
-        return false;
-    }
-    wl_data_offer_receive(selection_offer_, mime, fds[1]);
-    close(fds[1]);
-    wl_display_flush(display);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-    char chunk[4096];
-    for (;;) {
-        const ssize_t n = read(fds[0], chunk, sizeof(chunk));
-        if (n > 0) {
-            out.append(chunk, static_cast<size_t>(n));
-            continue;
-        }
-        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            break;
-        }
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              deadline - std::chrono::steady_clock::now())
-                              .count();
-        pollfd p{fds[0], POLLIN, 0};
-        if (left <= 0 || poll(&p, 1, static_cast<int>(left)) <= 0) {
-            break;
-        }
-    }
-    close(fds[0]);
-    return true;
+    return receive(selection_offer_, mime, out);
 }
 
 void WaylandPlatform::on_global_remove(uint32_t name) {
@@ -1594,6 +1640,322 @@ vx_result WaylandPlatform::create_window(vx_window &window, const vx_window_desc
     }
     return r;
 }
+
+// Read one MIME type of an offer (500 ms at most: the writer is another client).
+bool WaylandPlatform::receive(wl_data_offer *offer, const char *mime, std::string &out) {
+    out.clear();
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        return false;
+    }
+    wl_data_offer_receive(offer, mime, fds[1]);
+    close(fds[1]);
+    wl_display_flush(display);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    char chunk[4096];
+    bool ok = true;
+    for (;;) {
+        const ssize_t n = read(fds[0], chunk, sizeof(chunk));
+        if (n > 0) {
+            try {
+                out.append(chunk, static_cast<size_t>(n));
+            } catch (const std::bad_alloc &) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            break;
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        pollfd p{fds[0], POLLIN, 0};
+        if (left <= 0 || poll(&p, 1, static_cast<int>(left)) <= 0) {
+            break;
+        }
+    }
+    close(fds[0]);
+    return ok;
+}
+
+// ---- drag and drop (wl_data_device v3) --------------------------------------
+
+namespace {
+
+constexpr const char *kTextMimes[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"};
+
+uint32_t wl_actions_from(uint32_t vx_actions) {
+    uint32_t out = 0;
+    if ((vx_actions & VX_DRAG_ACTION_COPY) != 0U) {
+        out |= WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    }
+    if ((vx_actions & VX_DRAG_ACTION_MOVE) != 0U) {
+        out |= WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+    }
+    return out; // Wayland has no link action
+}
+
+uint32_t vx_actions_from(uint32_t wl_actions) {
+    uint32_t out = 0;
+    if ((wl_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) != 0U) {
+        out |= VX_DRAG_ACTION_COPY;
+    }
+    if ((wl_actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) != 0U) {
+        out |= VX_DRAG_ACTION_MOVE;
+    }
+    return out;
+}
+
+} // namespace
+
+const WaylandPlatform::Offer *WaylandPlatform::find_offer(wl_data_offer *offer) const {
+    for (const Offer &o : offers_) {
+        if (o.offer == offer) {
+            return &o;
+        }
+    }
+    return nullptr;
+}
+
+void WaylandPlatform::on_offer_source_actions(wl_data_offer *offer, uint32_t actions) {
+    for (Offer &o : offers_) {
+        if (o.offer == offer) {
+            o.source_actions = actions;
+        }
+    }
+}
+
+// Tell the compositor what the window under the drag would do with it.
+void WaylandPlatform::answer_dnd(WaylandWindow *w) {
+    if (dnd_offer_ == nullptr || w == nullptr || w != dnd_window_) {
+        return;
+    }
+    const uint32_t action = effective_drop_action(*w->window());
+    const char *mime = nullptr;
+    if (action != VX_DRAG_ACTION_NONE) {
+        if (const Offer *o = find_offer(dnd_offer_)) {
+            for (const std::string &m : o->mimes) {
+                if (mime == nullptr && (m == "text/uri-list" || m == kTextMimes[0] || m == kTextMimes[1] ||
+                                        m == kTextMimes[2])) {
+                    mime = m.c_str();
+                }
+            }
+        }
+    }
+    wl_data_offer_accept(dnd_offer_, dnd_serial_, mime);
+    if (wl_data_offer_get_version(dnd_offer_) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
+        const uint32_t wl_action = mime != nullptr ? wl_actions_from(action) : 0U;
+        wl_data_offer_set_actions(dnd_offer_, wl_action, wl_action);
+    }
+    wl_display_flush(display);
+}
+
+void WaylandPlatform::on_dnd_enter(uint32_t serial, wl_surface *surface, wl_fixed_t x, wl_fixed_t y,
+                                   wl_data_offer *offer) {
+    if (dnd_offer_ != nullptr && dnd_offer_ != offer) {
+        on_dnd_leave();
+    }
+    dnd_window_ = find(surface);
+    dnd_serial_ = serial;
+    dnd_offer_ = offer;
+    dnd_formats_ = 0;
+    uint32_t allowed = VX_DRAG_ACTION_COPY;
+    if (const Offer *o = offer != nullptr ? find_offer(offer) : nullptr) {
+        for (const std::string &m : o->mimes) {
+            if (m == "text/uri-list") {
+                dnd_formats_ |= VX_DRAG_FORMAT_FILES;
+            } else if (m == kTextMimes[0] || m == kTextMimes[1] || m == kTextMimes[2]) {
+                dnd_formats_ |= VX_DRAG_FORMAT_TEXT;
+            }
+        }
+        if (o->source_actions != 0U) {
+            allowed = vx_actions_from(o->source_actions);
+        }
+    }
+    if (dnd_window_ == nullptr || offer == nullptr || allowed == 0U) {
+        if (offer != nullptr) {
+            wl_data_offer_accept(offer, serial, nullptr);
+        }
+        return;
+    }
+    dnd_pos_ = vx_point{static_cast<float>(wl_fixed_to_double(x)), static_cast<float>(wl_fixed_to_double(y))};
+    post_drag(dnd_window_->window(), VX_EVENT_DRAG_ENTER, dnd_pos_, dnd_formats_, allowed, modifiers);
+    answer_dnd(dnd_window_);
+}
+
+void WaylandPlatform::on_dnd_motion(wl_fixed_t x, wl_fixed_t y) {
+    if (dnd_window_ == nullptr || dnd_offer_ == nullptr) {
+        return;
+    }
+    dnd_pos_ = vx_point{static_cast<float>(wl_fixed_to_double(x)), static_cast<float>(wl_fixed_to_double(y))};
+    vx_window *w = dnd_window_->window();
+    post_drag(w, VX_EVENT_DRAG_OVER, dnd_pos_, dnd_formats_, w->drag_allowed, modifiers);
+    answer_dnd(dnd_window_);
+}
+
+void WaylandPlatform::on_dnd_leave() {
+    if (dnd_window_ != nullptr) {
+        vx_window *w = dnd_window_->window();
+        post_drag(w, VX_EVENT_DRAG_LEAVE, dnd_pos_, dnd_formats_, w->drag_allowed, modifiers);
+    }
+    if (dnd_offer_ != nullptr) {
+        drop_offer(dnd_offer_);
+    }
+    dnd_offer_ = nullptr;
+    dnd_window_ = nullptr;
+}
+
+void WaylandPlatform::on_dnd_drop() {
+    wl_data_offer *offer = dnd_offer_;
+    WaylandWindow *target = dnd_window_;
+    dnd_offer_ = nullptr;
+    dnd_window_ = nullptr;
+    if (offer == nullptr) {
+        return;
+    }
+    if (target == nullptr) {
+        drop_offer(offer);
+        return;
+    }
+    vx_window *w = target->window();
+    const uint32_t action = effective_drop_action(*w);
+    DragPayload data;
+    if (action != VX_DRAG_ACTION_NONE) {
+        if (drag_source_ != nullptr && self_drag().active) {
+            // Our own drag: reading it through the compositor would wait on
+            // ourselves (the source is served by this thread).
+            try {
+                data = drag_payload_;
+            } catch (const std::bad_alloc &) {
+            }
+        } else if (const Offer *o = find_offer(offer)) {
+            std::vector<std::string> mimes = o->mimes; // receive() may not touch offers_, but be safe
+            for (const std::string &m : mimes) {
+                if ((dnd_formats_ & w->drop_formats & VX_DRAG_FORMAT_FILES) != 0U && m == "text/uri-list" &&
+                    data.files.empty()) {
+                    std::string list;
+                    if (receive(offer, m.c_str(), list)) {
+                        data.files = paths_from_uri_list(list);
+                    }
+                }
+            }
+            if ((dnd_formats_ & w->drop_formats & VX_DRAG_FORMAT_TEXT) != 0U) {
+                for (const char *want : kTextMimes) {
+                    if (data.has_text) {
+                        break;
+                    }
+                    for (const std::string &m : mimes) {
+                        if (m == want && !data.has_text) {
+                            data.has_text = receive(offer, want, data.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t allowed = w->drag_allowed;
+    const uint32_t done = post_drop(w, dnd_pos_, std::move(data), allowed, modifiers);
+    if (done != VX_DRAG_ACTION_NONE && wl_data_offer_get_version(offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
+        wl_data_offer_set_actions(offer, wl_actions_from(done), wl_actions_from(done));
+        wl_data_offer_finish(offer);
+    }
+    drop_offer(offer);
+    wl_display_flush(display);
+}
+
+void WaylandPlatform::on_source_action(wl_data_source *source, uint32_t action) {
+    if (source == drag_source_) {
+        drag_action_ = vx_actions_from(action);
+    }
+}
+
+void WaylandPlatform::on_source_dnd_finished(wl_data_source *source) {
+    if (source != drag_source_) {
+        return;
+    }
+    const uint32_t action = drag_action_ != 0U ? drag_action_ : static_cast<uint32_t>(VX_DRAG_ACTION_COPY);
+    drag_source_ = nullptr;
+    drag_payload_ = DragPayload{};
+    wl_data_source_destroy(source);
+    finish_self_drag(action);
+}
+
+vx_result WaylandPlatform::start_drag(WaylandWindow &w, const DragPayload &payload, uint32_t actions) {
+    create_data_device();
+    if (data_device_ == nullptr) {
+        return VX_ERROR_UNSUPPORTED;
+    }
+    if (drag_source_ != nullptr || button_serial == 0 || buttons_down_ == 0) {
+        return VX_ERROR_INVALID_STATE; // a drag needs the button that is still held
+    }
+    const uint32_t wl_actions = wl_actions_from(actions);
+    if (wl_actions == 0U) {
+        return VX_ERROR_UNSUPPORTED;
+    }
+    try {
+        drag_payload_ = payload;
+    } catch (const std::bad_alloc &) {
+        return VX_ERROR_OUT_OF_MEMORY;
+    }
+    wl_data_source *source = wl_data_device_manager_create_data_source(data_device_manager);
+    if (source == nullptr) {
+        drag_payload_ = DragPayload{};
+        return VX_ERROR_PLATFORM;
+    }
+    wl_data_source_add_listener(source, &kDataSourceListener, this);
+    if (!payload.files.empty()) {
+        wl_data_source_offer(source, "text/uri-list");
+    }
+    if (payload.has_text) {
+        for (const char *mime : kTextMimes) {
+            wl_data_source_offer(source, mime);
+        }
+    }
+    if (wl_data_source_get_version(source) >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) {
+        wl_data_source_set_actions(source, wl_actions);
+    }
+    drag_source_ = source;
+    drag_action_ = 0;
+    wl_data_device_start_drag(data_device_, source, w.surface(), nullptr, button_serial);
+    wl_display_flush(display);
+    return VX_OK;
+}
+
+void WaylandPlatform::cancel_drag() {
+    if (drag_source_ != nullptr) {
+        wl_data_source_destroy(drag_source_); // ends the drag for the compositor
+        drag_source_ = nullptr;
+        drag_payload_ = DragPayload{};
+        wl_display_flush(display);
+        finish_self_drag(VX_DRAG_ACTION_NONE);
+    }
+}
+
+// ---- WaylandWindow: owner and drag and drop ---------------------------------
+
+void WaylandWindow::apply_owner() {
+    xdg_toplevel *parent = nullptr;
+    if (window_->owner != nullptr && window_->owner->native) {
+        parent = static_cast<WaylandWindow *>(window_->owner->native.get())->toplevel();
+    }
+    xdg_toplevel_set_parent(toplevel_, parent);
+    wl_display_flush(platform_.display);
+}
+
+vx_result WaylandWindow::set_drop_target(uint32_t formats) {
+    (void)formats; // every surface receives wl_data_device events; post_drag() filters
+    return VX_OK;
+}
+
+vx_result WaylandWindow::start_drag(const DragPayload &payload, uint32_t actions) {
+    return platform_.start_drag(*this, payload, actions);
+}
+
+void WaylandWindow::cancel_drag() { platform_.cancel_drag(); }
+
+void WaylandWindow::drop_action_changed() { platform_.answer_dnd(this); }
 
 void WaylandPlatform::read_socket(int timeout_ms) {
     while (wl_display_prepare_read(display) != 0) {

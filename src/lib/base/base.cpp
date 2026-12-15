@@ -58,6 +58,8 @@ const char *vx_result_string(vx_result result) {
         return "invalid state";
     case VX_ERROR_LIMIT_REACHED:
         return "limit reached";
+    case VX_ERROR_CANCELLED:
+        return "cancelled";
     default:
         return "unrecognized result code";
     }

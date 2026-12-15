@@ -10,6 +10,13 @@
 //   backend_x11.cpp       Xlib, borderless via _MOTIF_WM_HINTS
 //   backend_wayland.cpp   xdg-shell with client-side decorations
 //   keymap.cpp            platform scancodes -> enum vx_key (USB HID usages)
+//   dnd.cpp               drag-and-drop state shared by every backend
+//   dnd_win32.cpp         OLE IDropTarget / IDropSource / IDataObject
+//   desktop.cpp           vexel/desktop.h: argument checks, dispatch to
+//   desktop_win32.cpp       IFileDialog, TaskDialog, Shell_NotifyIcon, toasts
+//   desktop_linux.cpp       XDG portal, kdialog/zenity, StatusNotifierItem,
+//                           dbusmenu, freedesktop notifications
+//   dbus.cpp / dbus.hpp   a small D-Bus client (wire protocol, own thread)
 
 #pragma once
 
@@ -18,12 +25,24 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace vexel::window {
+
+// Data carried by a drag (into or out of the app).
+struct DragPayload {
+    bool has_text = false;
+    std::string text;
+    std::vector<std::string> files;
+    uint32_t formats() const {
+        return (has_text ? static_cast<uint32_t>(VX_DRAG_FORMAT_TEXT) : 0U) |
+               (!files.empty() ? static_cast<uint32_t>(VX_DRAG_FORMAT_FILES) : 0U);
+    }
+};
 
 // One OS window. Owned by vx_window::native; lives on the UI thread.
 class NativeWindow {
@@ -64,6 +83,25 @@ class NativeWindow {
         (void)enabled;
         (void)caret;
     }
+    // Owner changed (vx_window::owner already updated). UI thread.
+    virtual void apply_owner() {}
+    // Drop-target formats changed (0 = not a drop target).
+    virtual vx_result set_drop_target(uint32_t formats) {
+        (void)formats;
+        return VX_OK;
+    }
+    // Start an OS drag of `payload`. VX_ERROR_UNSUPPORTED makes the common
+    // code run a process-local drag (headless).
+    virtual vx_result start_drag(const DragPayload &payload, uint32_t actions) {
+        (void)payload;
+        (void)actions;
+        return VX_ERROR_UNSUPPORTED;
+    }
+    // Abandon a drag started by start_drag (X11, Wayland).
+    virtual void cancel_drag() {}
+    // vx_window_set_drop_action changed the answer during a drag: tell the
+    // source now instead of at the next motion (X11, Wayland).
+    virtual void drop_action_changed() {}
 };
 
 // Process-wide OS connection. Selected when the first window is created.
@@ -139,6 +177,17 @@ struct vx_window {
     vx_irect screen_client{0, 0, 0, 0};
     vx_irect screen_frame{0, 0, 0, 0};
 
+    // Owned windows (UI thread).
+    vx_window *owner = nullptr;
+
+    // Drag and drop (UI thread).
+    uint32_t drop_formats = 0;     // vx_window_set_drop_target
+    uint32_t drop_action = 0;      // vx_window_set_drop_action (the answer)
+    uint32_t drag_allowed = 0;     // the current drag's source actions
+    bool drag_inside = false;      // between DRAG_ENTER and LEAVE / DROP
+    uint32_t simulated_formats = 0; // vx_window_simulate_drop: the ENTER's data
+    vexel::window::DragPayload drop_data; // data of the latest drop
+
     std::unique_ptr<vexel::window::NativeWindow> native;
 };
 
@@ -146,16 +195,69 @@ namespace vexel::window {
 
 // Process-wide loop state. Holds non-owning pointers to live windows; each
 // window is owned by the caller between vx_window_create/vx_window_destroy.
+struct LoopTask {
+    vx_loop_task_fn fn = nullptr;
+    void *userdata = nullptr;
+};
+
 struct EventLoop {
     std::mutex mutex;
     std::condition_variable wakeup; // headless backend only
     std::vector<vx_window *> windows;
+    std::deque<LoopTask> tasks; // vx_loop_post
     bool wake_requested = false;
     int dispatch_depth = 0; // UI thread only
+    // Objects that keep the loop alive without windows (tray icons).
+    uint32_t keep_alive = 0;
+    // Win32: inside DoDragDrop started by this process. Drag events to our
+    // own windows are dispatched right away (nested) instead of queued.
+    int modal_drag_depth = 0; // UI thread only
     std::unique_ptr<Platform> platform;
 
     static EventLoop &instance();
 };
+
+// The platform, selected on first use (a window, a tray icon, a dialog).
+// Returns nullptr when a forced backend is unavailable.
+Platform *ensure_platform();
+// Wake the loop from any thread.
+void wake_platform();
+// Queue a task from any thread (vx_loop_post without the argument check).
+bool post_task(vx_loop_task_fn fn, void *userdata);
+// Keep vx_wait_events() running without windows (tray icons). UI thread.
+void add_keep_alive(int delta);
+// Hand a closure to the UI thread from any thread (desktop.cpp). Closures
+// still queued at exit are destroyed, not leaked.
+void post_ui(std::function<void()> fn);
+
+// ---- drag and drop (dnd.cpp; UI thread) -------------------------------------
+
+// A drag that this process started and that has not finished yet.
+struct SelfDrag {
+    bool active = false;
+    vx_window *source = nullptr;
+    DragPayload payload;
+    uint32_t allowed = 0;
+};
+SelfDrag &self_drag();
+// A window is going away: forget it as a drag source.
+void window_destroyed_dnd(vx_window *w);
+// Backend -> common: a drag moved over / left / dropped on a drop target.
+// Updates the window's drag state and queues (or, inside a Win32 modal
+// drag, dispatches) the event. Returns the window's current answer
+// (enum vx_drag_action, already limited to `allowed`).
+uint32_t post_drag(vx_window *w, uint32_t type, vx_point logical, uint32_t formats, uint32_t allowed,
+                   uint32_t modifiers);
+// DROP with its data (the backend has read it). Returns the action.
+uint32_t post_drop(vx_window *w, vx_point logical, DragPayload &&data, uint32_t allowed, uint32_t modifiers);
+// A drag started by this process ended (queues VX_EVENT_DRAG_FINISHED).
+void finish_self_drag(uint32_t action);
+// The window's answer limited to what the source allows.
+uint32_t effective_drop_action(const vx_window &w);
+// text/uri-list <-> paths (RFC 8089 file:// URIs, percent-encoded).
+std::vector<std::string> paths_from_uri_list(const std::string &uri_list);
+std::string uri_list_from_paths(const std::vector<std::string> &paths);
+std::string file_uri(const std::string &path);
 
 // ---- helpers for backends (UI thread) ------------------------------------
 
@@ -195,6 +297,18 @@ float effective_resize_border(const vx_window &window);
 // size/move loop). No-op when already dispatching.
 void dispatch_now();
 bool is_registered_locked(const vx_window *window);
+// Deliver queued events of every window right now, even while already
+// dispatching (Win32 modal drag loops). UI thread.
+void dispatch_nested();
+
+#if defined(_WIN32)
+// dnd_win32.cpp (OLE). hwnd is an HWND.
+vx_result win32_set_drop_target(void *hwnd, vx_window *window, bool enabled);
+// Runs DoDragDrop (modal; dispatches nested). out_action: the drop's effect.
+vx_result win32_do_drag(const DragPayload &payload, uint32_t actions, uint32_t &out_action);
+void win32_cancel_drag();
+void win32_ole_shutdown();
+#endif
 // True when a dispatch would deliver something (or a wake is pending).
 // Requires EventLoop::mutex.
 bool has_pending_locked();

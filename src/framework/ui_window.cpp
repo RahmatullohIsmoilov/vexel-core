@@ -71,6 +71,7 @@ vx_irect to_physical(const vx_rect &r, float scale, int32_t max_w, int32_t max_h
 UiWindow::UiWindow(App &a) : app(a) {}
 
 UiWindow::~UiWindow() {
+    app.window_gone(this);
     cancel_tooltip_timer();
     tooltip_shown = nullptr;
     tooltip_pending = nullptr;
@@ -468,6 +469,7 @@ void UiWindow::paint(const vx_irect &device_damage) {
     if (tooltip_shown != nullptr) {
         tooltip_shown->paint_overlay(p);
     }
+    paint_drop_highlight(p);
     startup_mark("  widgets drawn");
     vx_canvas_end_frame(canvas);
     const uint64_t t1 = now_ns();
@@ -758,6 +760,16 @@ void UiWindow::widget_destroyed(vx_widget *w) {
         tooltip_pending = nullptr;
     }
     key_hooks.erase(std::remove(key_hooks.begin(), key_hooks.end(), w), key_hooks.end());
+    if (drop_highlight == w) {
+        drop_highlight = nullptr;
+    }
+    if (os_drop_widget == w) {
+        os_drop_widget = nullptr;
+        os_drop_answer = 0;
+    }
+    if (drag_press == w) {
+        drag_press = nullptr;
+    }
     overlays.erase(std::remove(overlays.begin(), overlays.end(), w), overlays.end());
     std::replace(focus_before_overlay.begin(), focus_before_overlay.end(), w, static_cast<vx_widget *>(nullptr));
 }
@@ -849,6 +861,9 @@ void UiWindow::handle_mouse_move(vx_point p) {
         caption_hover = ch;
         damage(vx_rect{0.0f, 0.0f, width, titlebar_height()});
     }
+    if (drag_mouse_move(p)) {
+        return; // a widget drag
+    }
     if (capture != nullptr) {
         MouseEvent e;
         e.pos = p;
@@ -877,6 +892,9 @@ void UiWindow::handle_mouse_button(const vx_event_mouse &m) {
     e.button = m.button;
     e.clicks = m.clicks;
     e.modifiers = m.modifiers;
+    if (drag_mouse_button(m)) {
+        return; // dropped (or still dragging)
+    }
     if (!m.pressed) {
         if (capture != nullptr) {
             vx_widget *c = capture;
@@ -990,6 +1008,9 @@ bool UiWindow::handle_key(const vx_event_key &k) {
 }
 
 bool UiWindow::route_key(const vx_event_key &k) {
+    if (drag_key(k)) {
+        return true; // carrying a drag, or Ctrl+Shift+D
+    }
     const bool is_alt = k.keycode == VX_KEY_LEFT_ALT || k.keycode == VX_KEY_RIGHT_ALT;
     if (!k.pressed) {
         // Alt pressed and released with nothing in between: the menu bar.
@@ -1170,6 +1191,18 @@ bool UiWindow::handle_event(const vx_event &ev) {
     }
     bool handled = false;
     bool input = false;
+    if (input_blocked > 0) {
+        switch (ev.type) {
+        case VX_EVENT_MOUSE_MOVE:
+        case VX_EVENT_MOUSE_BUTTON:
+        case VX_EVENT_MOUSE_WHEEL:
+        case VX_EVENT_KEY:
+        case VX_EVENT_TEXT_INPUT:
+        case VX_EVENT_IME_COMPOSITION:
+            return false; // a built-in dialog owned by this window is open
+        default: break;
+        }
+    }
     switch (ev.type) {
     case VX_EVENT_RESIZE: {
         width = static_cast<float>(ev.data.resize.width);
@@ -1274,8 +1307,16 @@ bool UiWindow::handle_event(const vx_event &ev) {
         }
         break;
     case VX_EVENT_CLOSE_REQUESTED:
+        close_requested(); // pop-outs dock first
         destroy_resources();
         return true;
+    case VX_EVENT_DRAG_ENTER:
+    case VX_EVENT_DRAG_OVER:
+    case VX_EVENT_DRAG_LEAVE:
+    case VX_EVENT_DROP:
+    case VX_EVENT_DRAG_FINISHED:
+        handled = handle_drag_event(ev);
+        break;
     default:
         break;
     }
@@ -1409,6 +1450,7 @@ void vx_ui_window_destroy(vx_ui_window *window) {
         return;
     }
     App &app = window->app;
+    window->close_requested(); // pop-outs in it go home, its own pop-outs too
     auto it = std::find_if(app.windows.begin(), app.windows.end(),
                            [window](const std::unique_ptr<vx_ui_window> &p) { return p.get() == window; });
     if (it != app.windows.end()) {

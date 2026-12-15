@@ -120,6 +120,12 @@ vexel_add_module(vexel-window WINDOW "${VEXEL_LIB_DIR}/window"
         "${VEXEL_LIB_DIR}/window/clipboard_win32.cpp"
         "${VEXEL_LIB_DIR}/window/backend_x11.cpp"
         "${VEXEL_LIB_DIR}/window/backend_wayland.cpp"
+        "${VEXEL_LIB_DIR}/window/dnd.cpp"
+        "${VEXEL_LIB_DIR}/window/dnd_win32.cpp"
+        "${VEXEL_LIB_DIR}/window/desktop.cpp"
+        "${VEXEL_LIB_DIR}/window/desktop_win32.cpp"
+        "${VEXEL_LIB_DIR}/window/desktop_linux.cpp"
+        "${VEXEL_LIB_DIR}/window/dbus.cpp"
     DEPENDS vexel-base Threads::Threads)
 
 vexel_add_module(vexel-render RENDER "${VEXEL_LIB_DIR}/render"
@@ -137,7 +143,9 @@ if(WIN32)
         target_compile_definitions(${t} PRIVATE
             WINVER=0x0A00 _WIN32_WINNT=0x0A00 UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     endforeach()
-    target_link_libraries(vexel-window PRIVATE user32 dwmapi advapi32 imm32)
+    # Phase 5: ole32/shell32/comctl32/shlwapi for drag and drop, dialogs and
+    # the tray icon (WinRT toasts load combase.dll at run time).
+    target_link_libraries(vexel-window PRIVATE user32 dwmapi advapi32 imm32 ole32 oleaut32 shell32 uuid gdi32)
     target_link_libraries(vexel-render PRIVATE user32 gdi32 d2d1 d3d11 dxgi dxguid dcomp)
 endif()
 if(VEXEL_HAVE_X11)
@@ -237,6 +245,8 @@ if(VEXEL_BUILD_FRAMEWORK)
             "${PROJECT_SOURCE_DIR}/src/framework/widget_text_area.cpp"
             "${PROJECT_SOURCE_DIR}/src/framework/widgets_pickers.cpp"
             "${PROJECT_SOURCE_DIR}/src/framework/widgets_scroll.cpp"
+            "${PROJECT_SOURCE_DIR}/src/framework/desktop_ui.cpp"
+            "${PROJECT_SOURCE_DIR}/src/framework/dialogs_ui.cpp"
         DEPENDS vexel-window vexel-render vexel-text vexel-layout vexel-a11y)
 endif()
 
